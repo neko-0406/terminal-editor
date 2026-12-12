@@ -1,0 +1,934 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+
+use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
+use crate::clipboard::ClipboardManager;
+use crate::editor::EditorView;
+use crate::input::{Action, map_key_event};
+
+const DOUBLE_CLICK_MS: u128 = 400;
+const STATUS_MSG_TTL: Duration = Duration::from_secs(4);
+
+/// Represents an open document (buffer + file path), separated from `EditorView`
+/// to keep future multi-pane splits and LSP diagnostics decoupled.
+#[derive(Debug)]
+pub struct Document {
+    pub path: Option<PathBuf>,
+    pub buffer: TextBuffer,
+}
+
+impl Document {
+    pub fn new_empty() -> Self {
+        Self {
+            path: None,
+            buffer: TextBuffer::new(),
+        }
+    }
+
+    pub fn from_file(path: PathBuf) -> Result<Self> {
+        let buffer = TextBuffer::from_file(&path)?;
+        Ok(Self {
+            path: Some(path),
+            buffer,
+        })
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".to_string())
+    }
+
+    pub fn language_label(&self) -> &'static str {
+        let Some(ext) = self
+            .path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+        else {
+            return "Plain Text";
+        };
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => "Rust",
+            "toml" => "TOML",
+            "json" => "JSON",
+            "md" | "markdown" => "Markdown",
+            "py" => "Python",
+            "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
+            "ts" => "TypeScript",
+            "tsx" => "TSX",
+            _ => "Plain Text",
+        }
+    }
+}
+
+/// An editor tab pairing a `Document` with its per-view state.
+#[derive(Debug)]
+pub struct Tab {
+    pub doc: Document,
+    pub view: EditorView,
+}
+
+impl Tab {
+    pub fn new(doc: Document) -> Self {
+        Self {
+            doc,
+            view: EditorView::default(),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    ConfirmDialog,
+    SaveAsPrompt,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    CloseTab(usize),
+    Quit,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DialogButton {
+    Save,
+    Discard,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDialogState {
+    pub action: ConfirmAction,
+    pub tab_index: usize,
+    pub file_label: String,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveAsState {
+    pub tab_index: usize,
+    pub input: String,
+    pub cursor: usize,
+    pub then_action: Option<ConfirmAction>,
+}
+
+/// Cached screen coordinates populated by `ui::render` for exact mouse hit-testing.
+#[derive(Debug, Default, Clone)]
+pub struct UiLayout {
+    pub tab_bar: Rect,
+    pub tab_rects: Vec<(Rect, Rect)>,
+    pub new_tab_rect: Rect,
+    pub file_tree_area: Option<Rect>,
+    pub editor_area: Rect,
+    pub gutter_width: u16,
+    pub text_area: Rect,
+    pub status_bar: Rect,
+    pub dialog_buttons: Vec<(Rect, DialogButton)>,
+}
+
+/// Top-level application state.
+pub struct App {
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+    pub workspace_root: PathBuf,
+    pub focus: Focus,
+    pub clipboard: ClipboardManager,
+    pub confirm_dialog: Option<ConfirmDialogState>,
+    pub save_as: Option<SaveAsState>,
+    pub status_message: Option<(String, Instant)>,
+    pub should_quit: bool,
+    pub dragging_selection: bool,
+    pub layout: UiLayout,
+    last_click: Option<(Instant, u16, u16)>,
+}
+
+impl App {
+    /// Creates an `App` rooted at `workspace_root` with the provided initial files.
+    pub fn new(workspace_root: PathBuf, initial_files: Vec<PathBuf>) -> Self {
+        Self::with_clipboard(workspace_root, initial_files, ClipboardManager::new())
+    }
+
+    /// Creates an `App` with an explicit `ClipboardManager` (useful for tests).
+    pub fn with_clipboard(
+        workspace_root: PathBuf,
+        initial_files: Vec<PathBuf>,
+        clipboard: ClipboardManager,
+    ) -> Self {
+        let mut app = Self {
+            tabs: Vec::new(),
+            active_tab: 0,
+            workspace_root,
+            focus: Focus::Editor,
+            clipboard,
+            confirm_dialog: None,
+            save_as: None,
+            status_message: None,
+            should_quit: false,
+            dragging_selection: false,
+            layout: UiLayout::default(),
+            last_click: None,
+        };
+
+        for path in initial_files {
+            if let Err(err) = app.open_file(&path) {
+                app.set_status(format!("Failed to open {}: {err}", path.display()));
+            }
+        }
+
+        if app.tabs.is_empty() {
+            app.tabs.push(Tab::new(Document::new_empty()));
+        }
+
+        app
+    }
+
+    pub fn active(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn active_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn current_status_message(&self) -> Option<&str> {
+        self.status_message.as_ref().and_then(|(msg, ts)| {
+            if ts.elapsed() <= STATUS_MSG_TTL {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Opens `path` in a tab, focusing an existing tab if the same file is already open.
+    pub fn open_file(&mut self, path: &Path) -> Result<()> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(idx) = self.tabs.iter().position(|t| {
+            t.doc
+                .path
+                .as_deref()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                .is_some_and(|p| p == canonical)
+        }) {
+            self.active_tab = idx;
+            self.focus = Focus::Editor;
+            return Ok(());
+        }
+
+        let doc = if path.exists() {
+            Document::from_file(path.to_path_buf())?
+        } else {
+            let mut d = Document::new_empty();
+            d.path = Some(path.to_path_buf());
+            d
+        };
+
+        // Replace a single pristine empty untitled tab when opening the first file.
+        if self.tabs.len() == 1
+            && self.tabs[0].doc.path.is_none()
+            && !self.tabs[0].doc.buffer.is_dirty()
+            && self.tabs[0].doc.buffer.len_chars() == 0
+        {
+            self.tabs[0] = Tab::new(doc);
+            self.active_tab = 0;
+        } else {
+            self.tabs.push(Tab::new(doc));
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.focus = Focus::Editor;
+        Ok(())
+    }
+
+    pub fn new_tab(&mut self) {
+        self.tabs.push(Tab::new(Document::new_empty()));
+        self.active_tab = self.tabs.len() - 1;
+        self.focus = Focus::Editor;
+    }
+
+    pub fn next_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            self.active_tab = (self.active_tab + 1) % self.tabs.len();
+        }
+    }
+
+    pub fn prev_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+        }
+    }
+
+    /// Requests closing tab `idx`, prompting if there are unsaved changes.
+    pub fn request_close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].doc.buffer.is_dirty() {
+            self.confirm_dialog = Some(ConfirmDialogState {
+                action: ConfirmAction::CloseTab(idx),
+                tab_index: idx,
+                file_label: self.tabs[idx].doc.title(),
+                selected: 0,
+            });
+            self.focus = Focus::ConfirmDialog;
+        } else {
+            self.force_close_tab(idx);
+        }
+    }
+
+    fn force_close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(Document::new_empty()));
+            self.active_tab = 0;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+    }
+
+    /// Requests application exit, prompting on the first dirty tab if any exist.
+    pub fn request_quit(&mut self) {
+        if let Some(dirty_idx) = self.tabs.iter().position(|t| t.doc.buffer.is_dirty()) {
+            self.active_tab = dirty_idx;
+            self.confirm_dialog = Some(ConfirmDialogState {
+                action: ConfirmAction::Quit,
+                tab_index: dirty_idx,
+                file_label: self.tabs[dirty_idx].doc.title(),
+                selected: 0,
+            });
+            self.focus = Focus::ConfirmDialog;
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    /// Saves `tab_idx`, or opens Save As prompt if it has no path yet.
+    pub fn save_tab(&mut self, tab_idx: usize, then_action: Option<ConfirmAction>) -> bool {
+        if tab_idx >= self.tabs.len() {
+            return false;
+        }
+        if let Some(path) = self.tabs[tab_idx].doc.path.clone() {
+            match self.tabs[tab_idx].doc.buffer.save_to_file(&path) {
+                Ok(()) => {
+                    self.set_status(format!("Saved {}", self.tabs[tab_idx].doc.title()));
+                    true
+                }
+                Err(err) => {
+                    self.set_status(format!("Save error: {err}"));
+                    false
+                }
+            }
+        } else {
+            let default_name = self.workspace_root.join("untitled.txt");
+            let input = default_name.to_string_lossy().into_owned();
+            let cursor = input.chars().count();
+            self.save_as = Some(SaveAsState {
+                tab_index: tab_idx,
+                input,
+                cursor,
+                then_action,
+            });
+            self.focus = Focus::SaveAsPrompt;
+            false
+        }
+    }
+
+    /// Dispatches a `crossterm::event::Event` (already filtered or filtered here).
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                self.handle_key(key);
+            }
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Paste(text) => self.handle_paste_event(&text),
+            _ => {}
+        }
+    }
+
+    pub fn handle_paste_event(&mut self, text: &str) {
+        match self.focus {
+            Focus::Editor => {
+                let edits = self.active_mut().doc.buffer.insert_str(text);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Focus::SaveAsPrompt => {
+                if let Some(state) = self.save_as.as_mut() {
+                    let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    let byte_idx = char_to_byte(&state.input, state.cursor);
+                    state.input.insert_str(byte_idx, &clean);
+                    state.cursor += clean.chars().count();
+                }
+            }
+            Focus::ConfirmDialog => {}
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        match self.focus {
+            Focus::ConfirmDialog => self.handle_confirm_key(key),
+            Focus::SaveAsPrompt => self.handle_save_as_key(key),
+            Focus::Editor => {
+                if let Some(action) = map_key_event(key) {
+                    self.execute_action(action);
+                }
+            }
+        }
+    }
+
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        let Some(dialog) = self.confirm_dialog.as_mut() else {
+            self.focus = Focus::Editor;
+            return;
+        };
+
+        match key.code {
+            KeyCode::Left | KeyCode::BackTab => {
+                dialog.selected = (dialog.selected + 2) % 3;
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                dialog.selected = (dialog.selected + 1) % 3;
+            }
+            KeyCode::Enter => {
+                let btn = match dialog.selected {
+                    0 => DialogButton::Save,
+                    1 => DialogButton::Discard,
+                    _ => DialogButton::Cancel,
+                };
+                self.activate_dialog_button(btn);
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                self.activate_dialog_button(DialogButton::Save);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.activate_dialog_button(DialogButton::Discard);
+            }
+            KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => {
+                self.activate_dialog_button(DialogButton::Cancel);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn activate_dialog_button(&mut self, button: DialogButton) {
+        let Some(dialog) = self.confirm_dialog.take() else {
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.focus = Focus::Editor;
+
+        match button {
+            DialogButton::Cancel => {}
+            DialogButton::Save => {
+                if self.save_tab(dialog.tab_index, Some(dialog.action)) {
+                    self.finish_confirm_action(dialog.action, dialog.tab_index);
+                }
+            }
+            DialogButton::Discard => {
+                self.finish_confirm_action(dialog.action, dialog.tab_index);
+            }
+        }
+    }
+
+    fn finish_confirm_action(&mut self, action: ConfirmAction, tab_index: usize) {
+        match action {
+            ConfirmAction::CloseTab(idx) => {
+                self.force_close_tab(idx);
+            }
+            ConfirmAction::Quit => {
+                self.force_close_tab(tab_index);
+                // If another dirty tab remains, prompt for it next; otherwise quit.
+                if self.tabs.iter().any(|t| t.doc.buffer.is_dirty()) {
+                    self.request_quit();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+        }
+    }
+
+    fn handle_save_as_key(&mut self, key: KeyEvent) {
+        let Some(state) = self.save_as.as_mut() else {
+            self.focus = Focus::Editor;
+            return;
+        };
+
+        match key.code {
+            KeyCode::Esc => {
+                self.save_as = None;
+                self.focus = Focus::Editor;
+            }
+            KeyCode::Enter => {
+                let state = self.save_as.take().unwrap();
+                self.focus = Focus::Editor;
+                let trimmed = state.input.trim();
+                if trimmed.is_empty() {
+                    self.set_status("Save cancelled: empty path");
+                    return;
+                }
+                let path = PathBuf::from(trimmed);
+                if state.tab_index < self.tabs.len() {
+                    match self.tabs[state.tab_index].doc.buffer.save_to_file(&path) {
+                        Ok(()) => {
+                            self.tabs[state.tab_index].doc.path = Some(path);
+                            self.set_status(format!(
+                                "Saved {}",
+                                self.tabs[state.tab_index].doc.title()
+                            ));
+                            if let Some(then_action) = state.then_action {
+                                self.finish_confirm_action(then_action, state.tab_index);
+                            }
+                        }
+                        Err(err) => {
+                            self.set_status(format!("Save error: {err}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Left => {
+                state.cursor = state.cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let max = state.input.chars().count();
+                state.cursor = (state.cursor + 1).min(max);
+            }
+            KeyCode::Home => state.cursor = 0,
+            KeyCode::End => state.cursor = state.input.chars().count(),
+            KeyCode::Backspace => {
+                if state.cursor > 0 {
+                    let start = char_to_byte(&state.input, state.cursor - 1);
+                    let end = char_to_byte(&state.input, state.cursor);
+                    state.input.replace_range(start..end, "");
+                    state.cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                let len = state.input.chars().count();
+                if state.cursor < len {
+                    let start = char_to_byte(&state.input, state.cursor);
+                    let end = char_to_byte(&state.input, state.cursor + 1);
+                    state.input.replace_range(start..end, "");
+                }
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let byte_idx = char_to_byte(&state.input, state.cursor);
+                state.input.insert(byte_idx, ch);
+                state.cursor += 1;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn execute_action(&mut self, action: Action) {
+        let vh = self.layout.text_area.height as usize;
+
+        match action {
+            Action::MoveLeft { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_left(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveRight { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_right(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveUp { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_up(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveDown { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_down(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveWordLeft { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_word_left(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveWordRight { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_word_right(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveHome { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_home(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveEnd { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_end(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveDocStart { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_doc_start(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::MoveDocEnd { extend } => {
+                let tab = self.active_mut();
+                tab.view.move_doc_end(&mut tab.doc.buffer, extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::PageUp { extend } => {
+                let tab = self.active_mut();
+                tab.view.page_up(&mut tab.doc.buffer, vh.max(1), extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::PageDown { extend } => {
+                let tab = self.active_mut();
+                tab.view.page_down(&mut tab.doc.buffer, vh.max(1), extend);
+                self.ensure_active_cursor_visible();
+            }
+            Action::InsertChar(ch) => {
+                let tab = self.active_mut();
+                let edits = tab.view.insert_char_smart(&mut tab.doc.buffer, ch);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::NewLine => {
+                let tab = self.active_mut();
+                let edits = tab.view.insert_newline_auto_indent(&mut tab.doc.buffer);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::Backspace => {
+                let tab = self.active_mut();
+                let edits = tab.view.backspace_smart(&mut tab.doc.buffer);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::Delete => {
+                let tab = self.active_mut();
+                tab.view.desired_visual_col = None;
+                let edits = tab.doc.buffer.delete_forward();
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::Indent => {
+                let tab = self.active_mut();
+                let edits = tab.view.indent_lines(&mut tab.doc.buffer);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::Dedent => {
+                let tab = self.active_mut();
+                let edits = tab.view.dedent_lines(&mut tab.doc.buffer);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::Undo => {
+                let tab = self.active_mut();
+                tab.view.desired_visual_col = None;
+                let edits = tab.doc.buffer.undo();
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::Redo => {
+                let tab = self.active_mut();
+                tab.view.desired_visual_col = None;
+                let edits = tab.doc.buffer.redo();
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::SelectAll => {
+                let tab = self.active_mut();
+                tab.view.select_all(&mut tab.doc.buffer);
+            }
+            Action::Copy => {
+                if let Some(text) = self.active().doc.buffer.selected_text() {
+                    self.clipboard.copy(&text);
+                    self.set_status("Copied selection");
+                }
+            }
+            Action::Cut => {
+                if let Some(text) = self.active().doc.buffer.selected_text() {
+                    self.clipboard.copy(&text);
+                    let edits = self.active_mut().doc.buffer.delete_selection();
+                    self.on_buffer_edits(&edits);
+                    self.ensure_active_cursor_visible();
+                    self.set_status("Cut selection");
+                }
+            }
+            Action::Paste => {
+                let text = self.clipboard.paste();
+                if !text.is_empty() {
+                    let edits = self.active_mut().doc.buffer.insert_str(&text);
+                    self.on_buffer_edits(&edits);
+                    self.ensure_active_cursor_visible();
+                }
+            }
+            Action::Save => {
+                self.save_tab(self.active_tab, None);
+            }
+            Action::NewTab => self.new_tab(),
+            Action::CloseTab => self.request_close_tab(self.active_tab),
+            Action::NextTab => self.next_tab(),
+            Action::PrevTab => self.prev_tab(),
+            Action::Quit => self.request_quit(),
+            Action::ToggleSoftWrap => {
+                let tab = self.active_mut();
+                tab.view.soft_wrap = !tab.view.soft_wrap;
+                let state = if tab.view.soft_wrap { "ON" } else { "OFF" };
+                self.set_status(format!("Word Wrap: {state}"));
+            }
+            Action::ToggleWhitespace => {
+                let tab = self.active_mut();
+                tab.view.show_whitespace = !tab.view.show_whitespace;
+                let state = if tab.view.show_whitespace { "ON" } else { "OFF" };
+                self.set_status(format!("Show Whitespace: {state}"));
+            }
+            Action::Escape => {
+                let tab = self.active_mut();
+                let cur = tab.doc.buffer.cursor();
+                tab.doc.buffer.set_cursor(cur);
+            }
+            Action::ToggleFileTree
+            | Action::OpenQuickOpen
+            | Action::OpenCommandPalette
+            | Action::OpenFind
+            | Action::OpenReplace => {
+                // Wired in Steps 6 and 7.
+            }
+        }
+    }
+
+    fn on_buffer_edits(&mut self, _edits: &[BufferEdit]) {
+        // Incremental highlighter hook (wired in Step 8).
+    }
+
+    pub fn ensure_active_cursor_visible(&mut self) {
+        let vh = self.layout.text_area.height as usize;
+        let vw = self.layout.text_area.width as usize;
+        let tab = self.active_mut();
+        tab.view
+            .ensure_cursor_visible_basic(&tab.doc.buffer, vh, vw);
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let x = mouse.column;
+        let y = mouse.row;
+
+        if self.focus == Focus::ConfirmDialog {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                for (rect, btn) in self.layout.dialog_buttons.clone() {
+                    if rect_contains(rect, x, y) {
+                        self.activate_dialog_button(btn);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.focus != Focus::Editor {
+            return;
+        }
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.layout.tab_bar, x, y) {
+                    if rect_contains(self.layout.new_tab_rect, x, y) {
+                        self.new_tab();
+                        return;
+                    }
+                    for (idx, (tab_rect, close_rect)) in
+                        self.layout.tab_rects.clone().into_iter().enumerate()
+                    {
+                        if rect_contains(close_rect, x, y) {
+                            self.request_close_tab(idx);
+                            return;
+                        }
+                        if rect_contains(tab_rect, x, y) {
+                            self.active_tab = idx;
+                            return;
+                        }
+                    }
+                    return;
+                }
+
+                if rect_contains(self.layout.text_area, x, y) {
+                    let pos = self.screen_to_buffer_pos(x, y);
+                    let is_double = self
+                        .last_click
+                        .is_some_and(|(t, lx, ly)| {
+                            t.elapsed().as_millis() <= DOUBLE_CLICK_MS && lx == x && ly == y
+                        });
+                    self.last_click = Some((Instant::now(), x, y));
+
+                    if is_double {
+                        self.select_word_at(pos);
+                        self.dragging_selection = false;
+                    } else {
+                        let tab = self.active_mut();
+                        tab.view.desired_visual_col = None;
+                        tab.doc.buffer.break_undo_group();
+                        tab.doc.buffer.set_cursor(pos);
+                        self.dragging_selection = true;
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                for (idx, (tab_rect, _)) in self.layout.tab_rects.clone().into_iter().enumerate()
+                {
+                    if rect_contains(tab_rect, x, y) {
+                        self.request_close_tab(idx);
+                        return;
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging_selection => {
+                let pos = self.screen_to_buffer_pos(x, y);
+                let tab = self.active_mut();
+                let anchor = tab.doc.buffer.selection().anchor;
+                tab.doc.buffer.set_selection(Selection { anchor, head: pos });
+                self.ensure_active_cursor_visible();
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.dragging_selection = false;
+            }
+            MouseEventKind::ScrollUp => {
+                let tab = self.active_mut();
+                tab.view.scroll_y = tab.view.scroll_y.saturating_sub(3);
+            }
+            MouseEventKind::ScrollDown => {
+                let tab = self.active_mut();
+                let max_line = tab.doc.buffer.len_lines().saturating_sub(1);
+                tab.view.scroll_y = (tab.view.scroll_y + 3).min(max_line);
+            }
+            MouseEventKind::ScrollLeft => {
+                let tab = self.active_mut();
+                tab.view.scroll_x = tab.view.scroll_x.saturating_sub(4);
+            }
+            MouseEventKind::ScrollRight => {
+                let tab = self.active_mut();
+                tab.view.scroll_x = tab.view.scroll_x.saturating_add(4);
+            }
+            _ => {}
+        }
+    }
+
+    fn screen_to_buffer_pos(&self, x: u16, y: u16) -> Position {
+        let ta = self.layout.text_area;
+        let tab = self.active();
+        if ta.width == 0 || ta.height == 0 {
+            return tab.doc.buffer.cursor();
+        }
+        let rel_y = y.saturating_sub(ta.y).min(ta.height.saturating_sub(1)) as usize;
+        let rel_x = x.saturating_sub(ta.x) as usize;
+        let line = (tab.view.scroll_y + rel_y).min(tab.doc.buffer.len_lines().saturating_sub(1));
+        let vcol = tab.view.scroll_x + rel_x;
+        let col = tab.doc.buffer.visual_col_to_char_col(line, vcol);
+        Position::new(line, col)
+    }
+
+    fn select_word_at(&mut self, pos: Position) {
+        let tab = self.active_mut();
+        let line_chars: Vec<char> = tab.doc.buffer.line_str(pos.line).chars().collect();
+        if line_chars.is_empty() {
+            return;
+        }
+        let idx = pos.col.min(line_chars.len().saturating_sub(1));
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let target_is_word = is_word(line_chars[idx]);
+        let mut start = idx;
+        while start > 0 && is_word(line_chars[start - 1]) == target_is_word && !line_chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < line_chars.len()
+            && is_word(line_chars[end]) == target_is_word
+            && !line_chars[end].is_whitespace()
+        {
+            end += 1;
+        }
+        tab.doc.buffer.set_selection(Selection {
+            anchor: Position::new(pos.line, start),
+            head: Position::new(pos.line, end),
+        });
+    }
+}
+
+pub fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
+    x >= rect.x
+        && x < rect.x.saturating_add(rect.width)
+        && y >= rect.y
+        && y < rect.y.saturating_add(rect.height)
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_tab_close_triggers_confirm_dialog_and_discard_closes() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::InsertChar('a'));
+        assert!(app.active().doc.buffer.is_dirty());
+
+        app.execute_action(Action::CloseTab);
+        assert_eq!(app.focus, Focus::ConfirmDialog);
+        assert!(app.confirm_dialog.is_some());
+
+        // Cancel keeps tab open
+        app.activate_dialog_button(DialogButton::Cancel);
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.active().doc.buffer.is_dirty());
+
+        // Discard closes and replaces with fresh untitled tab
+        app.execute_action(Action::CloseTab);
+        app.activate_dialog_button(DialogButton::Discard);
+        assert!(!app.active().doc.buffer.is_dirty());
+        assert_eq!(app.active().doc.buffer.line_str(0), "");
+    }
+
+    #[test]
+    fn quit_on_clean_tabs_sets_should_quit() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::Quit);
+        assert!(app.should_quit);
+    }
+}

@@ -1,0 +1,514 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, DialogButton, Focus};
+use crate::buffer::{Position, grapheme_display_width};
+use crate::editor::find_matching_bracket;
+
+const BG_TAB_BAR: Color = Color::Rgb(30, 32, 40);
+const BG_TAB_ACTIVE: Color = Color::Rgb(50, 56, 72);
+const BG_STATUS_BAR: Color = Color::Rgb(32, 82, 132);
+const BG_SELECTION: Color = Color::Rgb(48, 76, 120);
+const BG_BRACKET_MATCH: Color = Color::Rgb(90, 90, 48);
+const FG_GUTTER: Color = Color::Rgb(115, 122, 140);
+const FG_TILDE: Color = Color::Rgb(80, 85, 100);
+const FG_DIRTY: Color = Color::Rgb(240, 190, 90);
+
+/// Renders the entire application UI and updates `app.layout` for mouse hit-testing.
+pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    let area = frame.area();
+    app.layout.tab_rects.clear();
+    app.layout.dialog_buttons.clear();
+    app.layout.file_tree_area = None;
+
+    if area.height < 3 || area.width < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    app.layout.tab_bar = chunks[0];
+    app.layout.editor_area = chunks[1];
+    app.layout.status_bar = chunks[2];
+
+    render_tab_bar(frame, app, chunks[0]);
+    render_editor_area(frame, app, chunks[1]);
+    render_status_bar(frame, app, chunks[2]);
+
+    match app.focus {
+        Focus::ConfirmDialog => render_confirm_dialog(frame, app, area),
+        Focus::SaveAsPrompt => render_save_as_prompt(frame, app, area),
+        Focus::Editor => {}
+    }
+}
+
+fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let mut spans = Vec::new();
+    let mut x_cursor = area.x;
+    let max_x = area.x + area.width;
+
+    for (idx, tab) in app.tabs.iter().enumerate() {
+        let is_active = idx == app.active_tab;
+        let dirty_mark = if tab.doc.buffer.is_dirty() { " ●" } else { "" };
+        let title = tab.doc.title();
+        let prefix = format!(" {title}{dirty_mark} ");
+        let close_btn = "× ";
+        let full_w = (prefix.width() + close_btn.width()) as u16;
+
+        if x_cursor + full_w > max_x.saturating_sub(4) && idx > 0 {
+            break;
+        }
+
+        let base_style = if is_active {
+            Style::default()
+                .bg(BG_TAB_ACTIVE)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(BG_TAB_BAR).fg(Color::Gray)
+        };
+
+        let close_style = if is_active {
+            base_style.fg(Color::LightRed)
+        } else {
+            base_style.fg(Color::DarkGray)
+        };
+
+        let tab_rect = Rect::new(x_cursor, area.y, full_w, 1);
+        let close_x = x_cursor + prefix.width() as u16;
+        let close_rect = Rect::new(close_x, area.y, close_btn.width() as u16, 1);
+        app.layout.tab_rects.push((tab_rect, close_rect));
+
+        if tab.doc.buffer.is_dirty() {
+            let name_part = format!(" {title} ");
+            spans.push(Span::styled(name_part, base_style));
+            spans.push(Span::styled("● ", base_style.fg(FG_DIRTY)));
+        } else {
+            spans.push(Span::styled(prefix, base_style));
+        }
+        spans.push(Span::styled(close_btn, close_style));
+        spans.push(Span::styled("│", Style::default().bg(BG_TAB_BAR).fg(Color::DarkGray)));
+
+        x_cursor = x_cursor.saturating_add(full_w + 1);
+    }
+
+    let plus = " [+] ";
+    let plus_w = plus.width() as u16;
+    if x_cursor + plus_w <= max_x {
+        app.layout.new_tab_rect = Rect::new(x_cursor, area.y, plus_w, 1);
+        spans.push(Span::styled(
+            plus,
+            Style::default().bg(BG_TAB_BAR).fg(Color::LightGreen),
+        ));
+    } else {
+        app.layout.new_tab_rect = Rect::default();
+    }
+
+    let line = Line::from(spans);
+    let widget = Paragraph::new(line).style(Style::default().bg(BG_TAB_BAR));
+    frame.render_widget(widget, area);
+}
+
+fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let tab = &app.tabs[app.active_tab];
+    let buf = &tab.doc.buffer;
+    let total_lines = buf.len_lines();
+    let digits = total_lines.max(1).to_string().len().max(2);
+    // Format: " {:>digits$} │ " -> 1 + digits + 3
+    let gutter_width = (digits + 4) as u16;
+    let gutter_width = gutter_width.min(area.width.saturating_sub(1));
+    let text_width = area.width.saturating_sub(gutter_width);
+
+    app.layout.gutter_width = gutter_width;
+    app.layout.text_area = Rect::new(area.x + gutter_width, area.y, text_width, area.height);
+
+    let sel_range = (!buf.selection().is_empty()).then(|| buf.selection().range());
+    let bracket_pair = find_matching_bracket(buf, buf.cursor());
+    let cursor = buf.cursor();
+
+    let mut lines_out = Vec::with_capacity(area.height as usize);
+    for row in 0..area.height as usize {
+        let line_idx = tab.view.scroll_y + row;
+        if line_idx < total_lines {
+            let line_num_style = if line_idx == cursor.line {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_GUTTER)
+            };
+            let gutter_str = format!(" {:>digits$} ", line_idx + 1);
+            let mut spans = vec![
+                Span::styled(gutter_str, line_num_style),
+                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+            ];
+
+            let line_text = buf.line_str(line_idx);
+            let content_spans = build_visible_line_spans(
+                &line_text,
+                line_idx,
+                tab.view.scroll_x,
+                text_width as usize,
+                buf.tab_width(),
+                sel_range,
+                bracket_pair,
+            );
+            spans.extend(content_spans);
+            lines_out.push(Line::from(spans));
+        } else {
+            let blank_num = " ".repeat(digits + 2);
+            lines_out.push(Line::from(vec![
+                Span::styled(blank_num, Style::default().fg(FG_GUTTER)),
+                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                Span::styled("~", Style::default().fg(FG_TILDE)),
+            ]));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines_out), area);
+
+    // Position terminal hardware cursor when Editor is focused and cursor is inside viewport.
+    if app.focus == Focus::Editor && text_width > 0 {
+        let cur_vcol = buf.char_col_to_visual_col(cursor.line, cursor.col);
+        if cursor.line >= tab.view.scroll_y
+            && cursor.line < tab.view.scroll_y + area.height as usize
+            && cur_vcol >= tab.view.scroll_x
+            && cur_vcol < tab.view.scroll_x + text_width as usize
+        {
+            let cx = app.layout.text_area.x + (cur_vcol - tab.view.scroll_x) as u16;
+            let cy = app.layout.text_area.y + (cursor.line - tab.view.scroll_y) as u16;
+            frame.set_cursor_position((cx, cy));
+        }
+    }
+}
+
+fn build_visible_line_spans(
+    line_text: &str,
+    line_idx: usize,
+    scroll_x: usize,
+    viewport_width: usize,
+    tab_width: usize,
+    sel_range: Option<(Position, Position)>,
+    bracket_pair: Option<(Position, Position)>,
+) -> Vec<Span<'static>> {
+    if viewport_width == 0 {
+        return Vec::new();
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_run = String::new();
+    let mut cur_style: Option<Style> = None;
+    let mut vcol = 0usize;
+    let mut char_col = 0usize;
+    let view_end = scroll_x + viewport_width;
+
+    let flush = |run: &mut String, style: &mut Option<Style>, out: &mut Vec<Span<'static>>| {
+        if !run.is_empty() {
+            out.push(Span::styled(
+                std::mem::take(run),
+                style.unwrap_or_default(),
+            ));
+        }
+    };
+
+    for g in line_text.graphemes(true) {
+        let g_chars = g.chars().count();
+        let w = grapheme_display_width(g, vcol, tab_width);
+        let g_end_vcol = vcol + w;
+
+        if g_end_vcol <= scroll_x {
+            vcol = g_end_vcol;
+            char_col += g_chars;
+            continue;
+        }
+        if vcol >= view_end {
+            break;
+        }
+
+        let pos = Position::new(line_idx, char_col);
+        let style = cell_style(pos, sel_range, bracket_pair);
+
+        let rendered = if g == "\t" {
+            let vis_start = vcol.max(scroll_x);
+            let vis_end = g_end_vcol.min(view_end);
+            " ".repeat(vis_end.saturating_sub(vis_start))
+        } else if vcol < scroll_x || g_end_vcol > view_end {
+            // Partially clipped wide character at left or right viewport edge.
+            let vis_start = vcol.max(scroll_x);
+            let vis_end = g_end_vcol.min(view_end);
+            " ".repeat(vis_end.saturating_sub(vis_start))
+        } else {
+            g.to_string()
+        };
+
+        if cur_style == Some(style) {
+            cur_run.push_str(&rendered);
+        } else {
+            flush(&mut cur_run, &mut cur_style, &mut spans);
+            cur_style = Some(style);
+            cur_run = rendered;
+        }
+
+        vcol = g_end_vcol;
+        char_col += g_chars;
+    }
+
+    flush(&mut cur_run, &mut cur_style, &mut spans);
+
+    // If selection extends past EOL onto the next line, highlight 1 trailing cell.
+    if vcol >= scroll_x
+        && vcol < view_end
+        && let Some((s, e)) = sel_range
+    {
+        let eol_pos = Position::new(line_idx, char_col);
+        if s <= eol_pos && eol_pos < e {
+            spans.push(Span::styled(" ", Style::default().bg(BG_SELECTION)));
+        }
+    }
+
+    spans
+}
+
+fn cell_style(
+    pos: Position,
+    sel_range: Option<(Position, Position)>,
+    bracket_pair: Option<(Position, Position)>,
+) -> Style {
+    let mut style = Style::default();
+    if let Some((a, b)) = bracket_pair
+        && (pos == a || pos == b)
+    {
+        style = style
+            .bg(BG_BRACKET_MATCH)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    if let Some((start, end)) = sel_range
+        && pos >= start
+        && pos < end
+    {
+        style = style.bg(BG_SELECTION);
+    }
+    style
+}
+
+fn render_status_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let tab = app.active();
+    let cursor = tab.doc.buffer.cursor();
+    let dirty = if tab.doc.buffer.is_dirty() { " *" } else { "" };
+    let vcol = tab.doc.buffer.char_col_to_visual_col(cursor.line, cursor.col);
+
+    let mut left = format!(
+        " [{}{}]  Ln {}, Col {}",
+        tab.doc.title(),
+        dirty,
+        cursor.line + 1,
+        vcol + 1
+    );
+    if let Some(msg) = app.current_status_message() {
+        left.push_str("  |  ");
+        left.push_str(msg);
+    }
+
+    let wrap_lbl = if tab.view.soft_wrap { "ON" } else { "OFF" };
+    let ws_lbl = if tab.view.show_whitespace { "ON" } else { "OFF" };
+    let right = format!(
+        "UTF-8 | {} | {} | Wrap:{} | WS:{} ",
+        tab.doc.buffer.line_ending().display_name(),
+        tab.doc.language_label(),
+        wrap_lbl,
+        ws_lbl
+    );
+
+    let total_w = area.width as usize;
+    let right_w = right.width();
+    let left_w = left.width();
+    let padding = total_w.saturating_sub(left_w + right_w);
+
+    let text = if left_w + right_w <= total_w {
+        format!("{left}{}{right}", " ".repeat(padding))
+    } else {
+        format!("{left}")
+    };
+
+    let widget = Paragraph::new(text).style(
+        Style::default()
+            .bg(BG_STATUS_BAR)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_widget(widget, area);
+}
+
+fn render_confirm_dialog(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let Some(dialog) = &app.confirm_dialog else {
+        return;
+    };
+
+    let popup = centered_rect(54, 7, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" Unsaved Changes ")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Rgb(36, 40, 50)).fg(Color::White));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 3 || inner.width < 10 {
+        return;
+    }
+
+    let prompt = format!("Save changes to '{}' before closing?", dialog.file_label);
+    frame.render_widget(
+        Paragraph::new(prompt),
+        Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 2),
+    );
+
+    let btn_y = inner.y + inner.height - 1;
+    let labels = [
+        (" [S]ave ", DialogButton::Save),
+        (" [D]on't Save ", DialogButton::Discard),
+        (" [C]ancel ", DialogButton::Cancel),
+    ];
+
+    let mut bx = inner.x + 1;
+    for (idx, (lbl, btn)) in labels.iter().enumerate() {
+        let w = lbl.width() as u16;
+        if bx + w > inner.x + inner.width {
+            break;
+        }
+        let rect = Rect::new(bx, btn_y, w, 1);
+        let style = if idx == dialog.selected {
+            Style::default()
+                .bg(Color::LightBlue)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(Color::Rgb(55, 60, 74)).fg(Color::White)
+        };
+        frame.render_widget(Paragraph::new(*lbl).style(style), rect);
+        app.layout.dialog_buttons.push((rect, *btn));
+        bx += w + 2;
+    }
+}
+
+fn render_save_as_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let Some(state) = &app.save_as else {
+        return;
+    };
+
+    let popup = centered_rect(60, 5, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" Save As (Enter to confirm, Esc to cancel) ")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Rgb(36, 40, 50)).fg(Color::White));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width > 2 && inner.height >= 1 {
+        let prefix = "Path: ";
+        let line = format!("{prefix}{}", state.input);
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 1),
+        );
+        let before_cursor: String = state.input.chars().take(state.cursor).collect();
+        let cx = inner.x + 1 + (prefix.width() + before_cursor.width()) as u16;
+        if cx < inner.x + inner.width {
+            frame.set_cursor_position((cx, inner.y));
+        }
+    }
+}
+
+pub fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::ClipboardManager;
+    use crate::input::Action;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                let w = sym.width().max(1) as u16;
+                x += w;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_tab_bar_japanese_text_gutter_and_status_bar() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut()
+            .doc
+            .buffer
+            .insert_str("fn main() {\n    println!(\"こんにちは\");\n}");
+
+        let backend = TestBackend::new(72, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("untitled"));
+        assert!(screen.contains("●"));
+        assert!(screen.contains("fn main()"));
+        assert!(screen.contains("こんにちは"));
+        assert!(screen.contains("UTF-8 | LF | Plain Text | Wrap:OFF | WS:OFF"));
+    }
+
+    #[test]
+    fn renders_confirm_dialog_on_dirty_close() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::InsertChar('x'));
+        app.execute_action(Action::CloseTab);
+
+        let backend = TestBackend::new(72, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Unsaved Changes"));
+        assert!(screen.contains("[S]ave"));
+        assert!(screen.contains("[D]on't Save"));
+        assert!(screen.contains("[C]ancel"));
+    }
+}

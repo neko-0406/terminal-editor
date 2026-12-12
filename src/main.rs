@@ -6,8 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -16,7 +15,9 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::widgets::{Block, Borders, Paragraph};
+
+use terminal_editor::app::App;
+use terminal_editor::ui;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -84,7 +85,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Parsed CLI startup targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliTargets {
     workspace_root: PathBuf,
@@ -131,34 +131,20 @@ fn main() -> Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.area();
-            let text = format!(
-                "terminal-editor initializing (root: {}, files: {})\nPress Ctrl+Q to quit.",
-                targets.workspace_root.display(),
-                targets.files.len()
-            );
-            let widget = Paragraph::new(text).block(
-                Block::default()
-                    .title("terminal-editor")
-                    .borders(Borders::ALL),
-            );
-            frame.render_widget(widget, area);
-        })?;
+    let mut app = App::new(targets.workspace_root, targets.files);
+
+    while !app.should_quit {
+        terminal.draw(|frame| ui::render(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
-                    {
-                        break;
-                    }
+            let ev = event::read()?;
+            app.handle_event(ev);
+            while event::poll(Duration::ZERO)? {
+                let next_ev = event::read()?;
+                app.handle_event(next_ev);
+                if app.should_quit {
+                    break;
                 }
-                _ => {}
             }
         }
     }
