@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 
 use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
 use crate::clipboard::ClipboardManager;
-use crate::editor::{EditorView, wrapped_xy_to_position};
+use crate::editor::{EditorView, SearchField, SearchState, wrapped_xy_to_position};
 use crate::input::{Action, map_key_event};
 
 const DOUBLE_CLICK_MS: u128 = 400;
@@ -89,6 +89,7 @@ impl Tab {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Focus {
     Editor,
+    SearchBar,
     ConfirmDialog,
     SaveAsPrompt,
 }
@@ -143,6 +144,7 @@ pub struct App {
     pub workspace_root: PathBuf,
     pub focus: Focus,
     pub clipboard: ClipboardManager,
+    pub search: SearchState,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub save_as: Option<SaveAsState>,
     pub status_message: Option<(String, Instant)>,
@@ -170,6 +172,7 @@ impl App {
             workspace_root,
             focus: Focus::Editor,
             clipboard,
+            search: SearchState::default(),
             confirm_dialog: None,
             save_as: None,
             status_message: None,
@@ -378,6 +381,26 @@ impl App {
                     state.cursor += clean.chars().count();
                 }
             }
+            Focus::SearchBar => {
+                let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                match self.search.active_field {
+                    SearchField::Query => {
+                        let b = char_to_byte(&self.search.query, self.search.query_cursor);
+                        self.search.query.insert_str(b, &clean);
+                        self.search.query_cursor += clean.chars().count();
+                        let cur = self.tabs[self.active_tab].doc.buffer.cursor();
+                        self.search
+                            .update_matches(&self.tabs[self.active_tab].doc.buffer, cur);
+                        self.search.jump_to_current(&mut self.tabs[self.active_tab].doc.buffer);
+                        self.ensure_active_cursor_visible();
+                    }
+                    SearchField::Replace => {
+                        let b = char_to_byte(&self.search.replacement, self.search.replace_cursor);
+                        self.search.replacement.insert_str(b, &clean);
+                        self.search.replace_cursor += clean.chars().count();
+                    }
+                }
+            }
             Focus::ConfirmDialog => {}
         }
     }
@@ -386,11 +409,113 @@ impl App {
         match self.focus {
             Focus::ConfirmDialog => self.handle_confirm_key(key),
             Focus::SaveAsPrompt => self.handle_save_as_key(key),
+            Focus::SearchBar => self.handle_search_key(key),
             Focus::Editor => {
                 if let Some(action) = map_key_event(key) {
                     self.execute_action(action);
                 }
             }
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            self.search.close();
+            self.focus = Focus::Editor;
+            return;
+        }
+        if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
+            if self.search.replace_mode {
+                self.search.active_field = match self.search.active_field {
+                    SearchField::Query => SearchField::Replace,
+                    SearchField::Replace => SearchField::Query,
+                };
+            }
+            return;
+        }
+        if key.code == KeyCode::Enter || key.code == KeyCode::F(3) {
+            if shift {
+                self.search.prev_match(&mut self.tabs[self.active_tab].doc.buffer);
+            } else {
+                self.search.next_match(&mut self.tabs[self.active_tab].doc.buffer);
+            }
+            self.ensure_active_cursor_visible();
+            return;
+        }
+        if alt && let KeyCode::Char(c) = key.code {
+            match c.to_ascii_lowercase() {
+                'c' => {
+                    self.search.case_sensitive = !self.search.case_sensitive;
+                    let cur = self.tabs[self.active_tab].doc.buffer.cursor();
+                    self.search
+                        .update_matches(&self.tabs[self.active_tab].doc.buffer, cur);
+                    self.search
+                        .jump_to_current(&mut self.tabs[self.active_tab].doc.buffer);
+                    self.ensure_active_cursor_visible();
+                }
+                'r' => {
+                    self.search.replace_mode = true;
+                    let edits = self
+                        .search
+                        .replace_current(&mut self.tabs[self.active_tab].doc.buffer);
+                    self.on_buffer_edits(&edits);
+                    self.ensure_active_cursor_visible();
+                }
+                'a' => {
+                    self.search.replace_mode = true;
+                    let (count, edits) = self
+                        .search
+                        .replace_all(&mut self.tabs[self.active_tab].doc.buffer);
+                    self.on_buffer_edits(&edits);
+                    self.ensure_active_cursor_visible();
+                    self.set_status(format!("Replaced {count} occurrences"));
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ctrl && let KeyCode::Char(c) = key.code {
+            match c.to_ascii_lowercase() {
+                'f' => {
+                    self.search.replace_mode = false;
+                    self.search.active_field = SearchField::Query;
+                    return;
+                }
+                'h' => {
+                    self.search.replace_mode = true;
+                    self.search.active_field = SearchField::Replace;
+                    return;
+                }
+                'v' => {
+                    let clip = self.clipboard.paste();
+                    self.handle_paste_event(&clip);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let mutated = match self.search.active_field {
+            SearchField::Query => {
+                edit_line_input(&mut self.search.query, &mut self.search.query_cursor, key)
+            }
+            SearchField::Replace => edit_line_input(
+                &mut self.search.replacement,
+                &mut self.search.replace_cursor,
+                key,
+            ),
+        };
+        if mutated && self.search.active_field == SearchField::Query {
+            let cur = self.tabs[self.active_tab].doc.buffer.cursor();
+            self.search
+                .update_matches(&self.tabs[self.active_tab].doc.buffer, cur);
+            self.search
+                .jump_to_current(&mut self.tabs[self.active_tab].doc.buffer);
+            self.ensure_active_cursor_visible();
         }
     }
 
@@ -503,41 +628,9 @@ impl App {
                     }
                 }
             }
-            KeyCode::Left => {
-                state.cursor = state.cursor.saturating_sub(1);
+            _ => {
+                edit_line_input(&mut state.input, &mut state.cursor, key);
             }
-            KeyCode::Right => {
-                let max = state.input.chars().count();
-                state.cursor = (state.cursor + 1).min(max);
-            }
-            KeyCode::Home => state.cursor = 0,
-            KeyCode::End => state.cursor = state.input.chars().count(),
-            KeyCode::Backspace => {
-                if state.cursor > 0 {
-                    let start = char_to_byte(&state.input, state.cursor - 1);
-                    let end = char_to_byte(&state.input, state.cursor);
-                    state.input.replace_range(start..end, "");
-                    state.cursor -= 1;
-                }
-            }
-            KeyCode::Delete => {
-                let len = state.input.chars().count();
-                if state.cursor < len {
-                    let start = char_to_byte(&state.input, state.cursor);
-                    let end = char_to_byte(&state.input, state.cursor + 1);
-                    state.input.replace_range(start..end, "");
-                }
-            }
-            KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let byte_idx = char_to_byte(&state.input, state.cursor);
-                state.input.insert(byte_idx, ch);
-                state.cursor += 1;
-            }
-            _ => {}
         }
     }
 
@@ -710,22 +803,40 @@ impl App {
                 self.set_status(format!("Show Whitespace: {state}"));
             }
             Action::Escape => {
-                let tab = self.active_mut();
-                let cur = tab.doc.buffer.cursor();
-                tab.doc.buffer.set_cursor(cur);
+                if self.search.active {
+                    self.search.close();
+                } else {
+                    let tab = self.active_mut();
+                    let cur = tab.doc.buffer.cursor();
+                    tab.doc.buffer.set_cursor(cur);
+                }
+            }
+            Action::OpenFind => {
+                let init = self.tabs[self.active_tab].doc.buffer.selected_text();
+                self.search
+                    .open(false, init, &self.tabs[self.active_tab].doc.buffer);
+                self.focus = Focus::SearchBar;
+            }
+            Action::OpenReplace => {
+                let init = self.tabs[self.active_tab].doc.buffer.selected_text();
+                self.search
+                    .open(true, init, &self.tabs[self.active_tab].doc.buffer);
+                self.focus = Focus::SearchBar;
             }
             Action::ToggleFileTree
             | Action::OpenQuickOpen
-            | Action::OpenCommandPalette
-            | Action::OpenFind
-            | Action::OpenReplace => {
-                // Wired in Steps 6 and 7.
+            | Action::OpenCommandPalette => {
+                // Wired in Step 7.
             }
         }
     }
 
-    fn on_buffer_edits(&mut self, _edits: &[BufferEdit]) {
-        // Incremental highlighter hook (wired in Step 8).
+    fn on_buffer_edits(&mut self, edits: &[BufferEdit]) {
+        if !edits.is_empty() && self.search.active {
+            let cur = self.tabs[self.active_tab].doc.buffer.cursor();
+            self.search
+                .update_matches(&self.tabs[self.active_tab].doc.buffer, cur);
+        }
     }
 
     pub fn ensure_active_cursor_visible(&mut self) {
@@ -757,12 +868,15 @@ impl App {
             return;
         }
 
-        if self.focus != Focus::Editor {
+        if !matches!(self.focus, Focus::Editor | Focus::SearchBar) {
             return;
         }
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.layout.text_area, x, y) {
+                    self.focus = Focus::Editor;
+                }
                 if rect_contains(self.layout.tab_bar, x, y) {
                     if rect_contains(self.layout.new_tab_rect, x, y) {
                         self.new_tab();
@@ -910,6 +1024,61 @@ pub fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
         && x < rect.x.saturating_add(rect.width)
         && y >= rect.y
         && y < rect.y.saturating_add(rect.height)
+}
+
+fn edit_line_input(text: &mut String, cursor: &mut usize, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Left => {
+            *cursor = cursor.saturating_sub(1);
+            false
+        }
+        KeyCode::Right => {
+            let max = text.chars().count();
+            *cursor = (*cursor + 1).min(max);
+            false
+        }
+        KeyCode::Home => {
+            *cursor = 0;
+            false
+        }
+        KeyCode::End => {
+            *cursor = text.chars().count();
+            false
+        }
+        KeyCode::Backspace => {
+            if *cursor > 0 {
+                let start = char_to_byte(text, *cursor - 1);
+                let end = char_to_byte(text, *cursor);
+                text.replace_range(start..end, "");
+                *cursor -= 1;
+                true
+            } else {
+                false
+            }
+        }
+        KeyCode::Delete => {
+            let len = text.chars().count();
+            if *cursor < len {
+                let start = char_to_byte(text, *cursor);
+                let end = char_to_byte(text, *cursor + 1);
+                text.replace_range(start..end, "");
+                true
+            } else {
+                false
+            }
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let byte_idx = char_to_byte(text, *cursor);
+            text.insert(byte_idx, ch);
+            *cursor += 1;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn char_to_byte(s: &str, char_idx: usize) -> usize {

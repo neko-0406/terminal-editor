@@ -880,6 +880,204 @@ pub fn slice_chars(s: &str, start_char: usize, end_char: usize) -> &str {
     }
 }
 
+/// One match found by incremental search.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub start: Position,
+    pub end: Position,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum SearchField {
+    #[default]
+    Query,
+    Replace,
+}
+
+/// Incremental search and replace state.
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
+    pub active: bool,
+    pub replace_mode: bool,
+    pub query: String,
+    pub query_cursor: usize,
+    pub replacement: String,
+    pub replace_cursor: usize,
+    pub active_field: SearchField,
+    pub case_sensitive: bool,
+    pub matches: Vec<SearchMatch>,
+    pub current_match: Option<usize>,
+}
+
+impl SearchState {
+    pub fn open(&mut self, replace_mode: bool, initial_query: Option<String>, buf: &TextBuffer) {
+        self.active = true;
+        self.replace_mode = replace_mode;
+        self.active_field = SearchField::Query;
+        if let Some(q) = initial_query
+            && !q.is_empty()
+            && !q.contains('\n')
+        {
+            self.query_cursor = q.chars().count();
+            self.query = q;
+        } else {
+            self.query_cursor = self.query.chars().count();
+        }
+        self.replace_cursor = self.replacement.chars().count();
+        self.update_matches(buf, buf.cursor());
+    }
+
+    pub fn close(&mut self) {
+        self.active = false;
+        self.matches.clear();
+        self.current_match = None;
+    }
+
+    /// Recomputes all matches across the buffer and selects the closest match at or after `cursor`.
+    pub fn update_matches(&mut self, buf: &TextBuffer, cursor: Position) {
+        self.matches.clear();
+        self.current_match = None;
+        if self.query.is_empty() {
+            return;
+        }
+
+        let query_lower: Vec<char> = if self.case_sensitive {
+            Vec::new()
+        } else {
+            self.query.chars().flat_map(|c| c.to_lowercase()).collect()
+        };
+
+        for line in 0..buf.len_lines() {
+            let line_str = buf.line_str(line);
+            if line_str.is_empty() {
+                continue;
+            }
+            if self.case_sensitive {
+                for (byte_idx, matched) in line_str.match_indices(&self.query) {
+                    let start_col = line_str[..byte_idx].chars().count();
+                    let end_col = start_col + matched.chars().count();
+                    self.matches.push(SearchMatch {
+                        start: Position::new(line, start_col),
+                        end: Position::new(line, end_col),
+                    });
+                }
+            } else {
+                let mut lower_chars: Vec<(usize, char)> = Vec::new();
+                let mut orig_char_len = 0usize;
+                for (orig_idx, ch) in line_str.chars().enumerate() {
+                    orig_char_len = orig_idx + 1;
+                    for lc in ch.to_lowercase() {
+                        lower_chars.push((orig_idx, lc));
+                    }
+                }
+                let qlen = query_lower.len();
+                if qlen == 0 || lower_chars.len() < qlen {
+                    continue;
+                }
+                let mut i = 0usize;
+                while i + qlen <= lower_chars.len() {
+                    let is_match = (0..qlen).all(|j| lower_chars[i + j].1 == query_lower[j]);
+                    if is_match {
+                        let start_col = lower_chars[i].0;
+                        let end_col = if i + qlen < lower_chars.len() {
+                            lower_chars[i + qlen].0
+                        } else {
+                            orig_char_len
+                        };
+                        self.matches.push(SearchMatch {
+                            start: Position::new(line, start_col),
+                            end: Position::new(line, end_col),
+                        });
+                        i += qlen;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        if !self.matches.is_empty() {
+            let idx = self
+                .matches
+                .iter()
+                .position(|m| m.start >= cursor)
+                .unwrap_or(0);
+            self.current_match = Some(idx);
+        }
+    }
+
+    pub fn jump_to_current(&self, buf: &mut TextBuffer) {
+        if let Some(idx) = self.current_match
+            && let Some(m) = self.matches.get(idx)
+        {
+            buf.set_selection(Selection {
+                anchor: m.start,
+                head: m.end,
+            });
+        }
+    }
+
+    pub fn next_match(&mut self, buf: &mut TextBuffer) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let next = match self.current_match {
+            Some(idx) => (idx + 1) % self.matches.len(),
+            None => 0,
+        };
+        self.current_match = Some(next);
+        self.jump_to_current(buf);
+    }
+
+    pub fn prev_match(&mut self, buf: &mut TextBuffer) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let prev = match self.current_match {
+            Some(idx) => (idx + self.matches.len() - 1) % self.matches.len(),
+            None => self.matches.len() - 1,
+        };
+        self.current_match = Some(prev);
+        self.jump_to_current(buf);
+    }
+
+    pub fn replace_current(&mut self, buf: &mut TextBuffer) -> Vec<BufferEdit> {
+        let Some(idx) = self.current_match else {
+            return Vec::new();
+        };
+        let Some(m) = self.matches.get(idx).copied() else {
+            return Vec::new();
+        };
+
+        let edits = buf.replace_range(m.start, m.end, &self.replacement, true);
+        let after_cursor = buf.cursor();
+        self.update_matches(buf, after_cursor);
+        self.jump_to_current(buf);
+        edits
+    }
+
+    pub fn replace_all(&mut self, buf: &mut TextBuffer) -> (usize, Vec<BufferEdit>) {
+        if self.matches.is_empty() {
+            return (0, Vec::new());
+        }
+        buf.break_undo_group();
+        let count = self.matches.len();
+        let mut all_edits = Vec::new();
+        for (i, m) in self.matches.iter().rev().enumerate() {
+            let edits = buf.replace_range_compound(
+                m.start,
+                m.end,
+                &self.replacement,
+                None,
+                i > 0,
+            );
+            all_edits.extend(edits);
+        }
+        self.update_matches(buf, buf.cursor());
+        (count, all_edits)
+    }
+}
+
 /// Renders a single grapheme cluster to its display string (handling tabs and optional
 /// whitespace visualization while preserving exact terminal cell width).
 pub fn render_grapheme_display(
@@ -1214,5 +1412,65 @@ mod tests {
         let (tab_str, is_ws3) = render_grapheme_display("\t", 1, 4, true);
         assert!(is_ws3);
         assert_eq!(tab_str.width(), 3);
+    }
+
+    #[test]
+    fn incremental_search_next_prev_and_case_toggle() {
+        let mut buf = TextBuffer::from_str("Hello hello\n日本語テスト\nHELLO");
+        let mut search = SearchState::default();
+        search.open(false, Some("hello".to_string()), &buf);
+        assert_eq!(search.matches.len(), 3);
+        assert_eq!(search.current_match, Some(0));
+
+        search.next_match(&mut buf);
+        assert_eq!(search.current_match, Some(1));
+        assert_eq!(buf.selected_text().as_deref(), Some("hello"));
+
+        search.next_match(&mut buf);
+        assert_eq!(search.current_match, Some(2));
+        assert_eq!(buf.selected_text().as_deref(), Some("HELLO"));
+
+        // Wrap around
+        search.next_match(&mut buf);
+        assert_eq!(search.current_match, Some(0));
+
+        search.prev_match(&mut buf);
+        assert_eq!(search.current_match, Some(2));
+
+        // Case-sensitive mode matches only exact lowercase "hello"
+        search.case_sensitive = true;
+        search.update_matches(&buf, Position::new(0, 0));
+        assert_eq!(search.matches.len(), 1);
+        assert_eq!(search.matches[0].start, Position::new(0, 6));
+
+        // Japanese search
+        search.query = "テスト".to_string();
+        search.update_matches(&buf, Position::new(0, 0));
+        assert_eq!(search.matches.len(), 1);
+        assert_eq!(search.matches[0].start, Position::new(1, 3));
+        assert_eq!(search.matches[0].end, Position::new(1, 6));
+    }
+
+    #[test]
+    fn replace_single_and_replace_all_with_single_undo() {
+        let mut buf = TextBuffer::from_str("foo bar foo baz foo");
+        let mut search = SearchState::default();
+        search.open(true, Some("foo".to_string()), &buf);
+        search.replacement = "qux".to_string();
+
+        // Single replace replaces first match and advances to next
+        search.replace_current(&mut buf);
+        assert_eq!(buf.line_str(0), "qux bar foo baz foo");
+        assert_eq!(search.matches.len(), 2);
+
+        // Replacement containing the query string does not cause an infinite loop
+        search.replacement = "foobar".to_string();
+        let (count, _) = search.replace_all(&mut buf);
+        assert_eq!(count, 2);
+        assert_eq!(buf.line_str(0), "qux bar foobar baz foobar");
+
+        // Single undo reverts entire replace_all
+        buf.undo();
+        assert_eq!(buf.line_str(0), "qux bar foo baz foo");
     }
 }

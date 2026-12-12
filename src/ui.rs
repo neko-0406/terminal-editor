@@ -9,7 +9,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, DialogButton, Focus};
 use crate::buffer::{Position, grapheme_display_width};
 use crate::editor::{
-    find_matching_bracket, position_to_wrapped_xy, render_grapheme_display, slice_chars, wrap_line,
+    SearchField, SearchState, find_matching_bracket, position_to_wrapped_xy,
+    render_grapheme_display, slice_chars, wrap_line,
 };
 
 const BG_TAB_BAR: Color = Color::Rgb(30, 32, 40);
@@ -17,6 +18,9 @@ const BG_TAB_ACTIVE: Color = Color::Rgb(50, 56, 72);
 const BG_STATUS_BAR: Color = Color::Rgb(32, 82, 132);
 const BG_SELECTION: Color = Color::Rgb(48, 76, 120);
 const BG_BRACKET_MATCH: Color = Color::Rgb(90, 90, 48);
+const BG_SEARCH_MATCH: Color = Color::Rgb(75, 70, 35);
+const BG_SEARCH_CURRENT: Color = Color::Rgb(165, 110, 30);
+const BG_SEARCH_BAR: Color = Color::Rgb(36, 40, 52);
 const FG_GUTTER: Color = Color::Rgb(115, 122, 140);
 const FG_TILDE: Color = Color::Rgb(80, 85, 100);
 const FG_DIRTY: Color = Color::Rgb(240, 190, 90);
@@ -43,17 +47,109 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         .split(area);
 
     app.layout.tab_bar = chunks[0];
-    app.layout.editor_area = chunks[1];
     app.layout.status_bar = chunks[2];
 
     render_tab_bar(frame, app, chunks[0]);
-    render_editor_area(frame, app, chunks[1]);
+
+    let main_area = chunks[1];
+    let code_area = if app.search.active && main_area.height > 2 {
+        let bar_h = if app.search.replace_mode { 2 } else { 1 };
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(bar_h), Constraint::Min(1)])
+            .split(main_area);
+        render_search_bar(frame, app, split[0]);
+        split[1]
+    } else {
+        main_area
+    };
+
+    app.layout.editor_area = code_area;
+    render_editor_area(frame, app, code_area);
     render_status_bar(frame, app, chunks[2]);
 
     match app.focus {
         Focus::ConfirmDialog => render_confirm_dialog(frame, app, area),
         Focus::SaveAsPrompt => render_save_as_prompt(frame, app, area),
-        Focus::Editor => {}
+        Focus::Editor | Focus::SearchBar => {}
+    }
+}
+
+fn render_search_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let s = &app.search;
+    let count_str = if s.matches.is_empty() {
+        if s.query.is_empty() {
+            "0/0".to_string()
+        } else {
+            "No matches".to_string()
+        }
+    } else {
+        let cur = s.current_match.map(|i| i + 1).unwrap_or(0);
+        format!("{cur}/{}", s.matches.len())
+    };
+    let case_badge = if s.case_sensitive { "[Aa:ON]" } else { "[Aa:OFF]" };
+
+    let query_style = if app.focus == Focus::SearchBar && s.active_field == SearchField::Query {
+        Style::default().bg(Color::Rgb(54, 62, 82)).fg(Color::White)
+    } else {
+        Style::default().bg(BG_SEARCH_BAR).fg(Color::Gray)
+    };
+
+    let mut lines = Vec::new();
+    let find_prefix = " Find: ";
+    let find_line = Line::from(vec![
+        Span::styled(find_prefix, Style::default().fg(Color::LightCyan).bold()),
+        Span::styled(format!("{:<24}", s.query), query_style),
+        Span::styled(format!("  {count_str}  "), Style::default().fg(Color::Yellow)),
+        Span::styled(case_badge, Style::default().fg(Color::LightGreen)),
+        Span::styled(
+            "  (Enter/F3:Next  Alt+C:Case  Esc:Close)",
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    lines.push(find_line);
+
+    if s.replace_mode && area.height >= 2 {
+        let rep_style = if app.focus == Focus::SearchBar && s.active_field == SearchField::Replace {
+            Style::default().bg(Color::Rgb(54, 62, 82)).fg(Color::White)
+        } else {
+            Style::default().bg(BG_SEARCH_BAR).fg(Color::Gray)
+        };
+        let rep_prefix = " Repl: ";
+        let rep_line = Line::from(vec![
+            Span::styled(rep_prefix, Style::default().fg(Color::LightMagenta).bold()),
+            Span::styled(format!("{:<24}", s.replacement), rep_style),
+            Span::styled(
+                "  (Tab:Switch  Alt+R:Replace  Alt+A:All)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]);
+        lines.push(rep_line);
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(BG_SEARCH_BAR)),
+        area,
+    );
+
+    if app.focus == Focus::SearchBar {
+        match s.active_field {
+            SearchField::Query => {
+                let before: String = s.query.chars().take(s.query_cursor).collect();
+                let cx = area.x + (" Find: ".width() + before.width()) as u16;
+                if cx < area.x + area.width {
+                    frame.set_cursor_position((cx, area.y));
+                }
+            }
+            SearchField::Replace if s.replace_mode && area.height >= 2 => {
+                let before: String = s.replacement.chars().take(s.replace_cursor).collect();
+                let cx = area.x + (" Repl: ".width() + before.width()) as u16;
+                if cx < area.x + area.width {
+                    frame.set_cursor_position((cx, area.y + 1));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -141,6 +237,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let bracket_pair = find_matching_bracket(buf, buf.cursor());
     let cursor = buf.cursor();
     let show_ws = tab.view.show_whitespace;
+    let search = &app.search;
 
     let mut lines_out = Vec::with_capacity(area.height as usize);
     if tab.view.soft_wrap && text_width > 0 {
@@ -181,6 +278,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     show_ws,
                     sel_range,
                     bracket_pair,
+                    search,
                 );
                 spans.extend(content_spans);
                 lines_out.push(Line::from(spans));
@@ -245,6 +343,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 show_ws,
                 sel_range,
                 bracket_pair,
+                search,
             );
             spans.extend(content_spans);
             lines_out.push(Line::from(spans));
@@ -286,6 +385,7 @@ fn build_segment_spans(
     show_whitespace: bool,
     sel_range: Option<(Position, Position)>,
     bracket_pair: Option<(Position, Position)>,
+    search: &SearchState,
 ) -> Vec<Span<'static>> {
     if viewport_width == 0 {
         return Vec::new();
@@ -323,7 +423,7 @@ fn build_segment_spans(
 
         let pos = Position::new(line_idx, char_col);
         let (ws_text, is_ws) = render_grapheme_display(g, vcol, tab_width, show_whitespace);
-        let mut style = cell_style(pos, sel_range, bracket_pair);
+        let mut style = cell_style(pos, sel_range, bracket_pair, search);
         if is_ws {
             style = style.fg(FG_WHITESPACE);
         }
@@ -369,8 +469,22 @@ fn cell_style(
     pos: Position,
     sel_range: Option<(Position, Position)>,
     bracket_pair: Option<(Position, Position)>,
+    search: &SearchState,
 ) -> Style {
     let mut style = Style::default();
+    if search.active && !search.matches.is_empty() {
+        for (idx, m) in search.matches.iter().enumerate() {
+            if pos >= m.start && pos < m.end {
+                let bg = if search.current_match == Some(idx) {
+                    BG_SEARCH_CURRENT
+                } else {
+                    BG_SEARCH_MATCH
+                };
+                style = style.bg(bg);
+                break;
+            }
+        }
+    }
     if let Some((a, b)) = bracket_pair
         && (pos == a || pos == b)
     {
@@ -632,5 +746,31 @@ mod tests {
         let wide_screen = buffer_text(&wide_terminal);
         assert!(wide_screen.contains("Wrap:ON"));
         assert!(wide_screen.contains("WS:ON"));
+    }
+
+    #[test]
+    fn renders_search_and_replace_bar_with_match_counts() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut().doc.buffer.insert_str("alpha beta alpha");
+        app.execute_action(Action::OpenReplace);
+        app.search.query = "alpha".to_string();
+        app.search.query_cursor = 5;
+        app.search.update_matches(
+            &app.tabs[app.active_tab].doc.buffer,
+            Position::new(0, 0),
+        );
+
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Find:"));
+        assert!(screen.contains("Repl:"));
+        assert!(screen.contains("1/2"));
     }
 }
