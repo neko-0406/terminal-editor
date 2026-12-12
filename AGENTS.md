@@ -3,7 +3,9 @@
 ## 1. プロジェクト設計方針（確定事項）
 
 - **操作体系**: モードレス（VS Code / micro 風：`Ctrl+S` 保存、`Ctrl+C` コピー、`Ctrl+V` 貼り付け等）
+- **対応プラットフォーム**: **Linux / Windows 両対応**（パス処理は `std::path` を使用し、OS 固有 API への直接依存を避け、`crossterm` の `KeyEventKind::Press` / `Repeat` 判定による Windows 二重入力防止・LF/CRLF 両対応を徹底する）
 - **方向性**: ターミナル IDE 寄り（将来のマルチペイン分割・プロジェクト内全文検索・LSP 連携を見据えた疎結合モジュール設計）
+- **詳細設計書**: 実装時は [docs/DESIGN.md](docs/DESIGN.md) のモジュール構成・データ構造・実装ステップに従うこと。
 - **技術スタック**:
   - **TUI / 入力**: `ratatui` + `crossterm`（対応端末では Kitty キーボードプロトコルを有効化し、`Ctrl+Shift` 系と標準端末キー `Ctrl+P` / `F1` 等を両立）
   - **テキストバッファ**: `ropey` + `unicode-width` / `unicode-segmentation`（日本語全角文字・書記素クラスタ対応）
