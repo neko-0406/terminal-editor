@@ -1,12 +1,30 @@
-use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::buffer::{
+    BufferEdit, Position, Selection, TextBuffer, char_col_to_byte_offset,
+    char_col_to_visual_col_str, grapheme_display_width, visual_col_to_char_col_str,
+};
 
 const MAX_BRACKET_SCAN_LINES: usize = 10_000;
+
+/// One visual row produced by soft-wrapping a logical buffer line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedSegment {
+    pub logical_line: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+    pub start_vcol: usize,
+    pub end_vcol: usize,
+    pub is_continuation: bool,
+}
 
 /// Per-pane editor viewport and UX settings, separated from `Document` to support
 /// future multi-pane splits.
 #[derive(Debug, Clone)]
 pub struct EditorView {
     pub scroll_y: usize,
+    pub scroll_wrap_offset: usize,
     pub scroll_x: usize,
     pub desired_visual_col: Option<usize>,
     pub soft_wrap: bool,
@@ -18,6 +36,7 @@ impl Default for EditorView {
     fn default() -> Self {
         Self {
             scroll_y: 0,
+            scroll_wrap_offset: 0,
             scroll_x: 0,
             desired_visual_col: None,
             soft_wrap: false,
@@ -84,6 +103,108 @@ impl EditorView {
             cur
         };
         self.apply_cursor_move(buf, target, extend);
+    }
+
+    pub fn move_up_with_width(
+        &mut self,
+        buf: &mut TextBuffer,
+        viewport_width: usize,
+        extend: bool,
+    ) {
+        if self.soft_wrap && viewport_width > 0 {
+            self.move_visual_vertical(buf, -1, viewport_width, extend);
+        } else {
+            self.move_up(buf, extend);
+        }
+    }
+
+    pub fn move_down_with_width(
+        &mut self,
+        buf: &mut TextBuffer,
+        viewport_width: usize,
+        extend: bool,
+    ) {
+        if self.soft_wrap && viewport_width > 0 {
+            self.move_visual_vertical(buf, 1, viewport_width, extend);
+        } else {
+            self.move_down(buf, extend);
+        }
+    }
+
+    fn move_visual_vertical(
+        &mut self,
+        buf: &mut TextBuffer,
+        delta: isize,
+        viewport_width: usize,
+        extend: bool,
+    ) {
+        buf.break_undo_group();
+        let cur = buf.cursor();
+        let line_text = buf.line_str(cur.line);
+        let segs = wrap_line(&line_text, cur.line, viewport_width, buf.tab_width());
+        let cur_seg_idx = segment_index_for_col(&segs, cur.col);
+        let cur_seg = &segs[cur_seg_idx];
+
+        let desired = self.desired_visual_col.unwrap_or_else(|| {
+            let slice = slice_chars(&line_text, cur_seg.start_char, cur.col);
+            char_col_to_visual_col_str(slice, cur.col - cur_seg.start_char, buf.tab_width())
+        });
+        self.desired_visual_col = Some(desired);
+
+        if delta < 0 {
+            if cur_seg_idx > 0 {
+                let target_seg = &segs[cur_seg_idx - 1];
+                let slice = slice_chars(&line_text, target_seg.start_char, target_seg.end_char);
+                let rel_col = visual_col_to_char_col_str(slice, desired, buf.tab_width());
+                let max_rel = (target_seg.end_char - target_seg.start_char).saturating_sub(1);
+                let col = target_seg.start_char + rel_col.min(max_rel);
+                self.apply_cursor_move(buf, Position::new(cur.line, col), extend);
+            } else if cur.line > 0 {
+                let prev_line = cur.line - 1;
+                let prev_text = buf.line_str(prev_line);
+                let prev_segs = wrap_line(&prev_text, prev_line, viewport_width, buf.tab_width());
+                let target_seg = prev_segs.last().unwrap();
+                let slice = slice_chars(&prev_text, target_seg.start_char, target_seg.end_char);
+                let rel_col = visual_col_to_char_col_str(slice, desired, buf.tab_width());
+                self.apply_cursor_move(
+                    buf,
+                    Position::new(prev_line, target_seg.start_char + rel_col),
+                    extend,
+                );
+            } else {
+                self.desired_visual_col = None;
+                self.apply_cursor_move(buf, Position::new(0, 0), extend);
+            }
+        } else if cur_seg_idx + 1 < segs.len() {
+            let target_seg = &segs[cur_seg_idx + 1];
+            let slice = slice_chars(&line_text, target_seg.start_char, target_seg.end_char);
+            let rel_col = visual_col_to_char_col_str(slice, desired, buf.tab_width());
+            let col = if cur_seg_idx + 2 < segs.len() {
+                let max_rel = (target_seg.end_char - target_seg.start_char).saturating_sub(1);
+                target_seg.start_char + rel_col.min(max_rel)
+            } else {
+                target_seg.start_char + rel_col
+            };
+            self.apply_cursor_move(buf, Position::new(cur.line, col), extend);
+        } else if cur.line + 1 < buf.len_lines() {
+            let next_line = cur.line + 1;
+            let next_text = buf.line_str(next_line);
+            let next_segs = wrap_line(&next_text, next_line, viewport_width, buf.tab_width());
+            let target_seg = &next_segs[0];
+            let slice = slice_chars(&next_text, target_seg.start_char, target_seg.end_char);
+            let rel_col = visual_col_to_char_col_str(slice, desired, buf.tab_width());
+            let col = if next_segs.len() > 1 {
+                let max_rel = (target_seg.end_char - target_seg.start_char).saturating_sub(1);
+                target_seg.start_char + rel_col.min(max_rel)
+            } else {
+                target_seg.start_char + rel_col
+            };
+            self.apply_cursor_move(buf, Position::new(next_line, col), extend);
+        } else {
+            self.desired_visual_col = None;
+            let len = buf.line_len_chars(cur.line);
+            self.apply_cursor_move(buf, Position::new(cur.line, len), extend);
+        }
     }
 
     pub fn move_up(&mut self, buf: &mut TextBuffer, extend: bool) {
@@ -493,6 +614,7 @@ impl EditorView {
         if viewport_height == 0 || viewport_width == 0 {
             return;
         }
+        self.scroll_wrap_offset = 0;
         let cur = buf.cursor();
         if cur.line < self.scroll_y {
             self.scroll_y = cur.line;
@@ -507,6 +629,287 @@ impl EditorView {
             self.scroll_x = vcol + 1 - viewport_width;
         }
     }
+
+    /// Ensures the cursor stays inside the visible soft-wrapped viewport.
+    pub fn ensure_cursor_visible_wrapped(
+        &mut self,
+        buf: &TextBuffer,
+        viewport_height: usize,
+        viewport_width: usize,
+    ) {
+        if viewport_height == 0 || viewport_width == 0 {
+            return;
+        }
+        self.scroll_x = 0;
+        let cur = buf.cursor();
+        let cur_line_text = buf.line_str(cur.line);
+        let cur_segs = wrap_line(&cur_line_text, cur.line, viewport_width, buf.tab_width());
+        let cur_seg_idx = segment_index_for_col(&cur_segs, cur.col);
+
+        if cur.line < self.scroll_y
+            || (cur.line == self.scroll_y && cur_seg_idx < self.scroll_wrap_offset)
+        {
+            self.scroll_y = cur.line;
+            self.scroll_wrap_offset = cur_seg_idx;
+            return;
+        }
+
+        // Count visual rows from (scroll_y, scroll_wrap_offset) to (cur.line, cur_seg_idx).
+        let mut rows_from_top = 0usize;
+        if cur.line == self.scroll_y {
+            rows_from_top = cur_seg_idx.saturating_sub(self.scroll_wrap_offset);
+        } else {
+            let first_text = buf.line_str(self.scroll_y);
+            let first_segs = wrap_line(&first_text, self.scroll_y, viewport_width, buf.tab_width());
+            rows_from_top += first_segs.len().saturating_sub(self.scroll_wrap_offset);
+            for line in (self.scroll_y + 1)..cur.line {
+                let text = buf.line_str(line);
+                rows_from_top += wrap_line(&text, line, viewport_width, buf.tab_width()).len();
+            }
+            rows_from_top += cur_seg_idx;
+        }
+
+        if rows_from_top >= viewport_height {
+            let advance = rows_from_top + 1 - viewport_height;
+            self.scroll_wrapped_down(buf, advance, viewport_width);
+        }
+    }
+
+    /// Scrolls downward by `visual_rows` wrapped rows.
+    pub fn scroll_wrapped_down(
+        &mut self,
+        buf: &TextBuffer,
+        mut visual_rows: usize,
+        viewport_width: usize,
+    ) {
+        let max_line = buf.len_lines().saturating_sub(1);
+        while visual_rows > 0 {
+            let text = buf.line_str(self.scroll_y);
+            let segs = wrap_line(&text, self.scroll_y, viewport_width, buf.tab_width());
+            let remaining = segs.len().saturating_sub(1).saturating_sub(self.scroll_wrap_offset);
+            if visual_rows <= remaining {
+                self.scroll_wrap_offset += visual_rows;
+                break;
+            }
+            if self.scroll_y >= max_line {
+                self.scroll_wrap_offset = segs.len().saturating_sub(1);
+                break;
+            }
+            visual_rows -= remaining + 1;
+            self.scroll_y += 1;
+            self.scroll_wrap_offset = 0;
+        }
+    }
+
+    /// Scrolls upward by `visual_rows` wrapped rows.
+    pub fn scroll_wrapped_up(
+        &mut self,
+        buf: &TextBuffer,
+        mut visual_rows: usize,
+        viewport_width: usize,
+    ) {
+        while visual_rows > 0 {
+            if visual_rows <= self.scroll_wrap_offset {
+                self.scroll_wrap_offset -= visual_rows;
+                break;
+            }
+            if self.scroll_y == 0 {
+                self.scroll_wrap_offset = 0;
+                break;
+            }
+            visual_rows -= self.scroll_wrap_offset + 1;
+            self.scroll_y -= 1;
+            let text = buf.line_str(self.scroll_y);
+            let segs = wrap_line(&text, self.scroll_y, viewport_width, buf.tab_width());
+            self.scroll_wrap_offset = segs.len().saturating_sub(1);
+        }
+    }
+}
+
+/// Soft-wraps a single logical line into visual segments of width <= `viewport_width`
+/// without splitting multi-cell wide characters across line breaks.
+pub fn wrap_line(
+    line_text: &str,
+    logical_line: usize,
+    viewport_width: usize,
+    tab_width: usize,
+) -> Vec<WrappedSegment> {
+    let max_w = viewport_width.max(1);
+    let mut segments = Vec::new();
+    let mut seg_start_char = 0usize;
+    let mut seg_start_vcol = 0usize;
+    let mut seg_width = 0usize;
+    let mut cur_char = 0usize;
+
+    for (_, g) in line_text.grapheme_indices(true) {
+        let g_chars = g.chars().count();
+        let mut w = grapheme_display_width(g, seg_width, tab_width);
+        if seg_width > 0 && seg_width + w > max_w {
+            segments.push(WrappedSegment {
+                logical_line,
+                start_char: seg_start_char,
+                end_char: cur_char,
+                start_vcol: seg_start_vcol,
+                end_vcol: seg_start_vcol + seg_width,
+                is_continuation: !segments.is_empty(),
+            });
+            seg_start_char = cur_char;
+            seg_start_vcol += seg_width;
+            seg_width = 0;
+            w = grapheme_display_width(g, 0, tab_width);
+        }
+        seg_width += w;
+        cur_char += g_chars;
+    }
+
+    segments.push(WrappedSegment {
+        logical_line,
+        start_char: seg_start_char,
+        end_char: cur_char,
+        start_vcol: seg_start_vcol,
+        end_vcol: seg_start_vcol + seg_width,
+        is_continuation: !segments.is_empty(),
+    });
+    segments
+}
+
+/// Returns the index of the wrapped segment containing `col`.
+pub fn segment_index_for_col(segs: &[WrappedSegment], col: usize) -> usize {
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_last = idx + 1 == segs.len();
+        if col >= seg.start_char && (col < seg.end_char || is_last) {
+            return idx;
+        }
+    }
+    segs.len().saturating_sub(1)
+}
+
+/// Maps a logical `Position` into viewport-relative `(rel_x, rel_y)` under soft wrap.
+pub fn position_to_wrapped_xy(
+    buf: &TextBuffer,
+    scroll_y: usize,
+    scroll_wrap_offset: usize,
+    pos: Position,
+    viewport_width: usize,
+) -> Option<(usize, usize)> {
+    if pos.line < scroll_y {
+        return None;
+    }
+    let tw = buf.tab_width();
+    let mut rel_y = 0usize;
+
+    for line in scroll_y..pos.line {
+        let text = buf.line_str(line);
+        let segs = wrap_line(&text, line, viewport_width, tw);
+        let skip = if line == scroll_y {
+            scroll_wrap_offset.min(segs.len())
+        } else {
+            0
+        };
+        rel_y += segs.len().saturating_sub(skip);
+    }
+
+    let text = buf.line_str(pos.line);
+    let segs = wrap_line(&text, pos.line, viewport_width, tw);
+    let seg_idx = segment_index_for_col(&segs, pos.col);
+    if pos.line == scroll_y && seg_idx < scroll_wrap_offset {
+        return None;
+    }
+    let skip = if pos.line == scroll_y {
+        scroll_wrap_offset
+    } else {
+        0
+    };
+    rel_y += seg_idx - skip;
+
+    let seg = &segs[seg_idx];
+    let slice = slice_chars(&text, seg.start_char, pos.col.min(seg.end_char));
+    let rel_x = char_col_to_visual_col_str(slice, pos.col.saturating_sub(seg.start_char), tw);
+    Some((rel_x, rel_y))
+}
+
+/// Maps viewport-relative `(rel_x, rel_y)` to a logical `Position` under soft wrap.
+pub fn wrapped_xy_to_position(
+    buf: &TextBuffer,
+    scroll_y: usize,
+    scroll_wrap_offset: usize,
+    rel_x: usize,
+    rel_y: usize,
+    viewport_width: usize,
+) -> Position {
+    let tw = buf.tab_width();
+    let total_lines = buf.len_lines();
+    let mut row_cursor = 0usize;
+
+    for line in scroll_y..total_lines {
+        let text = buf.line_str(line);
+        let segs = wrap_line(&text, line, viewport_width, tw);
+        let start_seg = if line == scroll_y {
+            scroll_wrap_offset.min(segs.len().saturating_sub(1))
+        } else {
+            0
+        };
+        for (idx, seg) in segs.iter().enumerate().skip(start_seg) {
+            if row_cursor == rel_y {
+                let slice = slice_chars(&text, seg.start_char, seg.end_char);
+                let rel_col = visual_col_to_char_col_str(slice, rel_x, tw);
+                let col = if idx + 1 < segs.len() {
+                    let max_rel = (seg.end_char - seg.start_char).saturating_sub(1);
+                    seg.start_char + rel_col.min(max_rel)
+                } else {
+                    seg.start_char + rel_col
+                };
+                return Position::new(line, col);
+            }
+            row_cursor += 1;
+        }
+    }
+
+    let last = total_lines.saturating_sub(1);
+    Position::new(last, buf.line_len_chars(last))
+}
+
+/// Slices `s` by `[start_char, end_char)`.
+pub fn slice_chars(s: &str, start_char: usize, end_char: usize) -> &str {
+    let start_b = char_col_to_byte_offset(s, start_char);
+    let end_b = char_col_to_byte_offset(s, end_char);
+    if start_b <= end_b && end_b <= s.len() {
+        &s[start_b..end_b]
+    } else {
+        ""
+    }
+}
+
+/// Renders a single grapheme cluster to its display string (handling tabs and optional
+/// whitespace visualization while preserving exact terminal cell width).
+pub fn render_grapheme_display(
+    g: &str,
+    seg_vcol: usize,
+    tab_width: usize,
+    show_whitespace: bool,
+) -> (String, bool) {
+    if g == "\t" {
+        let w = grapheme_display_width("\t", seg_vcol, tab_width);
+        if show_whitespace {
+            return (format!("→{}", " ".repeat(w.saturating_sub(1))), true);
+        }
+        return (" ".repeat(w), false);
+    }
+
+    if show_whitespace {
+        if g == " " {
+            return ("·".to_string(), true);
+        }
+        if g == "\u{3000}" {
+            let target_w = UnicodeWidthStr::width(g);
+            let marker = "□";
+            let marker_w = UnicodeWidthStr::width(marker);
+            let pad = target_w.saturating_sub(marker_w);
+            return (format!("{marker}{}", " ".repeat(pad)), true);
+        }
+    }
+
+    (g.to_string(), false)
 }
 
 /// Finds the matching bracket pair `(open_or_cursor_pos, matching_pos)` for `()`, `[]`, `{}`
@@ -758,5 +1161,58 @@ mod tests {
         // Single undo reverts entire dedent
         buf.undo();
         assert_eq!(buf.to_string_with_line_ending(), "    one\n    two\n    three");
+    }
+
+    #[test]
+    fn wrap_line_handles_wide_japanese_chars_without_splitting() {
+        // "aあいう" widths: 'a'(1) + 'あ'(2) + 'い'(2) + 'う'(2) = 7
+        // At viewport_width = 4:
+        // seg 0: "aあ" (width 3, adding 'い' would be 5 > 4)
+        // seg 1: "いう" (width 4)
+        let segs = wrap_line("aあいう", 0, 4, 4);
+        assert_eq!(segs.len(), 2);
+        assert_eq!((segs[0].start_char, segs[0].end_char, segs[0].is_continuation), (0, 2, false));
+        assert_eq!((segs[1].start_char, segs[1].end_char, segs[1].is_continuation), (2, 4, true));
+        assert_eq!(segs[0].end_vcol - segs[0].start_vcol, 3);
+        assert_eq!(segs[1].end_vcol - segs[1].start_vcol, 4);
+
+        // Empty line yields 1 segment
+        let empty = wrap_line("", 3, 10, 4);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].logical_line, 3);
+    }
+
+    #[test]
+    fn wrapped_xy_round_trip_and_scroll_visibility() {
+        let mut buf = TextBuffer::from_str("あいうえお\nabcdef");
+        let mut view = EditorView {
+            soft_wrap: true,
+            ..Default::default()
+        };
+        // Viewport width = 4 -> line 0 wraps into 3 segments: "あい"(0..2), "うえ"(2..4), "お"(4..5)
+        // line 1 wraps into 2 segments: "abcd"(0..4), "ef"(4..6)
+        let pos = Position::new(1, 5); // 'f' -> second segment of line 1, rel_x = 1
+        let xy = position_to_wrapped_xy(&buf, 0, 0, pos, 4).unwrap();
+        assert_eq!(xy, (1, 4));
+        assert_eq!(wrapped_xy_to_position(&buf, 0, 0, xy.0, xy.1, 4), pos);
+
+        buf.set_cursor(pos);
+        view.ensure_cursor_visible_wrapped(&buf, 3, 4);
+        assert!(position_to_wrapped_xy(&buf, view.scroll_y, view.scroll_wrap_offset, pos, 4).is_some());
+    }
+
+    #[test]
+    fn whitespace_visualization_preserves_exact_cell_width() {
+        let (half_sp, is_ws1) = render_grapheme_display(" ", 0, 4, true);
+        assert!(is_ws1);
+        assert_eq!(half_sp.width(), 1);
+
+        let (full_sp, is_ws2) = render_grapheme_display("\u{3000}", 0, 4, true);
+        assert!(is_ws2);
+        assert_eq!(full_sp.width(), "\u{3000}".width());
+
+        let (tab_str, is_ws3) = render_grapheme_display("\t", 1, 4, true);
+        assert!(is_ws3);
+        assert_eq!(tab_str.width(), 3);
     }
 }

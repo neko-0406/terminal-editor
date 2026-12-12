@@ -8,7 +8,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DialogButton, Focus};
 use crate::buffer::{Position, grapheme_display_width};
-use crate::editor::find_matching_bracket;
+use crate::editor::{
+    find_matching_bracket, position_to_wrapped_xy, render_grapheme_display, slice_chars, wrap_line,
+};
 
 const BG_TAB_BAR: Color = Color::Rgb(30, 32, 40);
 const BG_TAB_ACTIVE: Color = Color::Rgb(50, 56, 72);
@@ -18,6 +20,7 @@ const BG_BRACKET_MATCH: Color = Color::Rgb(90, 90, 48);
 const FG_GUTTER: Color = Color::Rgb(115, 122, 140);
 const FG_TILDE: Color = Color::Rgb(80, 85, 100);
 const FG_DIRTY: Color = Color::Rgb(240, 190, 90);
+const FG_WHITESPACE: Color = Color::Rgb(85, 92, 110);
 
 /// Renders the entire application UI and updates `app.layout` for mouse hit-testing.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
@@ -137,8 +140,84 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let sel_range = (!buf.selection().is_empty()).then(|| buf.selection().range());
     let bracket_pair = find_matching_bracket(buf, buf.cursor());
     let cursor = buf.cursor();
+    let show_ws = tab.view.show_whitespace;
 
     let mut lines_out = Vec::with_capacity(area.height as usize);
+    if tab.view.soft_wrap && text_width > 0 {
+        let mut line_idx = tab.view.scroll_y;
+        let mut seg_skip = tab.view.scroll_wrap_offset;
+
+        while lines_out.len() < area.height as usize && line_idx < total_lines {
+            let line_text = buf.line_str(line_idx);
+            let segs = wrap_line(&line_text, line_idx, text_width as usize, buf.tab_width());
+            for seg in segs.into_iter().skip(seg_skip) {
+                if lines_out.len() >= area.height as usize {
+                    break;
+                }
+                let gutter_str = if !seg.is_continuation {
+                    format!(" {:>digits$} ", line_idx + 1)
+                } else {
+                    " ".repeat(digits + 2)
+                };
+                let line_num_style = if line_idx == cursor.line {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG_GUTTER)
+                };
+                let mut spans = vec![
+                    Span::styled(gutter_str, line_num_style),
+                    Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                ];
+                let seg_slice = slice_chars(&line_text, seg.start_char, seg.end_char);
+                let content_spans = build_segment_spans(
+                    seg_slice,
+                    line_idx,
+                    seg.start_char,
+                    0,
+                    text_width as usize,
+                    buf.tab_width(),
+                    show_ws,
+                    sel_range,
+                    bracket_pair,
+                );
+                spans.extend(content_spans);
+                lines_out.push(Line::from(spans));
+            }
+            seg_skip = 0;
+            line_idx += 1;
+        }
+
+        while lines_out.len() < area.height as usize {
+            let blank_num = " ".repeat(digits + 2);
+            lines_out.push(Line::from(vec![
+                Span::styled(blank_num, Style::default().fg(FG_GUTTER)),
+                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                Span::styled("~", Style::default().fg(FG_TILDE)),
+            ]));
+        }
+
+        frame.render_widget(Paragraph::new(lines_out), area);
+
+        if app.focus == Focus::Editor
+            && let Some((rx, ry)) = position_to_wrapped_xy(
+                buf,
+                tab.view.scroll_y,
+                tab.view.scroll_wrap_offset,
+                cursor,
+                text_width as usize,
+            )
+            && ry < area.height as usize
+            && rx < text_width as usize
+        {
+            let cx = app.layout.text_area.x + rx as u16;
+            let cy = app.layout.text_area.y + ry as u16;
+            frame.set_cursor_position((cx, cy));
+        }
+        return;
+    }
+
     for row in 0..area.height as usize {
         let line_idx = tab.view.scroll_y + row;
         if line_idx < total_lines {
@@ -156,12 +235,14 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             ];
 
             let line_text = buf.line_str(line_idx);
-            let content_spans = build_visible_line_spans(
+            let content_spans = build_segment_spans(
                 &line_text,
                 line_idx,
+                0,
                 tab.view.scroll_x,
                 text_width as usize,
                 buf.tab_width(),
+                show_ws,
                 sel_range,
                 bracket_pair,
             );
@@ -194,12 +275,15 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
-fn build_visible_line_spans(
+#[allow(clippy::too_many_arguments)]
+fn build_segment_spans(
     line_text: &str,
     line_idx: usize,
+    base_char_col: usize,
     scroll_x: usize,
     viewport_width: usize,
     tab_width: usize,
+    show_whitespace: bool,
     sel_range: Option<(Position, Position)>,
     bracket_pair: Option<(Position, Position)>,
 ) -> Vec<Span<'static>> {
@@ -211,7 +295,7 @@ fn build_visible_line_spans(
     let mut cur_run = String::new();
     let mut cur_style: Option<Style> = None;
     let mut vcol = 0usize;
-    let mut char_col = 0usize;
+    let mut char_col = base_char_col;
     let view_end = scroll_x + viewport_width;
 
     let flush = |run: &mut String, style: &mut Option<Style>, out: &mut Vec<Span<'static>>| {
@@ -238,19 +322,19 @@ fn build_visible_line_spans(
         }
 
         let pos = Position::new(line_idx, char_col);
-        let style = cell_style(pos, sel_range, bracket_pair);
+        let (ws_text, is_ws) = render_grapheme_display(g, vcol, tab_width, show_whitespace);
+        let mut style = cell_style(pos, sel_range, bracket_pair);
+        if is_ws {
+            style = style.fg(FG_WHITESPACE);
+        }
 
-        let rendered = if g == "\t" {
-            let vis_start = vcol.max(scroll_x);
-            let vis_end = g_end_vcol.min(view_end);
-            " ".repeat(vis_end.saturating_sub(vis_start))
-        } else if vcol < scroll_x || g_end_vcol > view_end {
-            // Partially clipped wide character at left or right viewport edge.
+        let rendered = if vcol < scroll_x || g_end_vcol > view_end {
+            // Partially clipped wide character or tab at left or right viewport edge.
             let vis_start = vcol.max(scroll_x);
             let vis_end = g_end_vcol.min(view_end);
             " ".repeat(vis_end.saturating_sub(vis_start))
         } else {
-            g.to_string()
+            ws_text
         };
 
         if cur_style == Some(style) {
@@ -334,12 +418,18 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let total_w = area.width as usize;
     let right_w = right.width();
     let left_w = left.width();
-    let padding = total_w.saturating_sub(left_w + right_w);
 
     let text = if left_w + right_w <= total_w {
+        let padding = total_w - (left_w + right_w);
         format!("{left}{}{right}", " ".repeat(padding))
+    } else if total_w > right_w + 10 {
+        let avail_left = total_w - right_w - 1;
+        let truncated: String = left.chars().take(avail_left).collect();
+        let used = truncated.width() + right_w;
+        let pad = total_w.saturating_sub(used);
+        format!("{truncated}{}{right}", " ".repeat(pad))
     } else {
-        format!("{left}")
+        left
     };
 
     let widget = Paragraph::new(text).style(
@@ -510,5 +600,37 @@ mod tests {
         assert!(screen.contains("[S]ave"));
         assert!(screen.contains("[D]on't Save"));
         assert!(screen.contains("[C]ancel"));
+    }
+
+    #[test]
+    fn renders_soft_wrap_and_whitespace_markers() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut()
+            .doc
+            .buffer
+            .insert_str("a \u{3000}\tb\n0123456789abcdef");
+        app.execute_action(Action::ToggleSoftWrap);
+        app.execute_action(Action::ToggleWhitespace);
+
+        let backend = TestBackend::new(20, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("·□"));
+        assert!(screen.contains("→"));
+        // Line 2 ("0123456789abcdef") wraps inside narrow text area
+        assert!(screen.contains("0123456789"));
+
+        let wide_backend = TestBackend::new(90, 10);
+        let mut wide_terminal = Terminal::new(wide_backend).unwrap();
+        wide_terminal.draw(|f| render(f, &mut app)).unwrap();
+        let wide_screen = buffer_text(&wide_terminal);
+        assert!(wide_screen.contains("Wrap:ON"));
+        assert!(wide_screen.contains("WS:ON"));
     }
 }

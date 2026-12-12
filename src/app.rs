@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 
 use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
 use crate::clipboard::ClipboardManager;
-use crate::editor::EditorView;
+use crate::editor::{EditorView, wrapped_xy_to_position};
 use crate::input::{Action, map_key_event};
 
 const DOUBLE_CLICK_MS: u128 = 400;
@@ -556,13 +556,16 @@ impl App {
                 self.ensure_active_cursor_visible();
             }
             Action::MoveUp { extend } => {
+                let vw = self.layout.text_area.width as usize;
                 let tab = self.active_mut();
-                tab.view.move_up(&mut tab.doc.buffer, extend);
+                tab.view.move_up_with_width(&mut tab.doc.buffer, vw, extend);
                 self.ensure_active_cursor_visible();
             }
             Action::MoveDown { extend } => {
+                let vw = self.layout.text_area.width as usize;
                 let tab = self.active_mut();
-                tab.view.move_down(&mut tab.doc.buffer, extend);
+                tab.view
+                    .move_down_with_width(&mut tab.doc.buffer, vw, extend);
                 self.ensure_active_cursor_visible();
             }
             Action::MoveWordLeft { extend } => {
@@ -694,7 +697,10 @@ impl App {
             Action::ToggleSoftWrap => {
                 let tab = self.active_mut();
                 tab.view.soft_wrap = !tab.view.soft_wrap;
+                tab.view.scroll_wrap_offset = 0;
+                tab.view.scroll_x = 0;
                 let state = if tab.view.soft_wrap { "ON" } else { "OFF" };
+                self.ensure_active_cursor_visible();
                 self.set_status(format!("Word Wrap: {state}"));
             }
             Action::ToggleWhitespace => {
@@ -726,8 +732,13 @@ impl App {
         let vh = self.layout.text_area.height as usize;
         let vw = self.layout.text_area.width as usize;
         let tab = self.active_mut();
-        tab.view
-            .ensure_cursor_visible_basic(&tab.doc.buffer, vh, vw);
+        if tab.view.soft_wrap {
+            tab.view
+                .ensure_cursor_visible_wrapped(&tab.doc.buffer, vh, vw);
+        } else {
+            tab.view
+                .ensure_cursor_visible_basic(&tab.doc.buffer, vh, vw);
+        }
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -813,13 +824,23 @@ impl App {
                 self.dragging_selection = false;
             }
             MouseEventKind::ScrollUp => {
+                let vw = self.layout.text_area.width as usize;
                 let tab = self.active_mut();
-                tab.view.scroll_y = tab.view.scroll_y.saturating_sub(3);
+                if tab.view.soft_wrap && vw > 0 {
+                    tab.view.scroll_wrapped_up(&tab.doc.buffer, 3, vw);
+                } else {
+                    tab.view.scroll_y = tab.view.scroll_y.saturating_sub(3);
+                }
             }
             MouseEventKind::ScrollDown => {
+                let vw = self.layout.text_area.width as usize;
                 let tab = self.active_mut();
-                let max_line = tab.doc.buffer.len_lines().saturating_sub(1);
-                tab.view.scroll_y = (tab.view.scroll_y + 3).min(max_line);
+                if tab.view.soft_wrap && vw > 0 {
+                    tab.view.scroll_wrapped_down(&tab.doc.buffer, 3, vw);
+                } else {
+                    let max_line = tab.doc.buffer.len_lines().saturating_sub(1);
+                    tab.view.scroll_y = (tab.view.scroll_y + 3).min(max_line);
+                }
             }
             MouseEventKind::ScrollLeft => {
                 let tab = self.active_mut();
@@ -841,6 +862,16 @@ impl App {
         }
         let rel_y = y.saturating_sub(ta.y).min(ta.height.saturating_sub(1)) as usize;
         let rel_x = x.saturating_sub(ta.x) as usize;
+        if tab.view.soft_wrap {
+            return wrapped_xy_to_position(
+                &tab.doc.buffer,
+                tab.view.scroll_y,
+                tab.view.scroll_wrap_offset,
+                rel_x,
+                rel_y,
+                ta.width as usize,
+            );
+        }
         let line = (tab.view.scroll_y + rel_y).min(tab.doc.buffer.len_lines().saturating_sub(1));
         let vcol = tab.view.scroll_x + rel_x;
         let col = tab.doc.buffer.visual_col_to_char_col(line, vcol);
