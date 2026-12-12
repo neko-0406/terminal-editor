@@ -12,6 +12,7 @@ use crate::editor::{
     SearchField, SearchState, find_matching_bracket, position_to_wrapped_xy,
     render_grapheme_display, slice_chars, wrap_line,
 };
+use crate::palette::PaletteMode;
 
 const BG_TAB_BAR: Color = Color::Rgb(30, 32, 40);
 const BG_TAB_ACTIVE: Color = Color::Rgb(50, 56, 72);
@@ -21,6 +22,8 @@ const BG_BRACKET_MATCH: Color = Color::Rgb(90, 90, 48);
 const BG_SEARCH_MATCH: Color = Color::Rgb(75, 70, 35);
 const BG_SEARCH_CURRENT: Color = Color::Rgb(165, 110, 30);
 const BG_SEARCH_BAR: Color = Color::Rgb(36, 40, 52);
+const BG_SIDEBAR: Color = Color::Rgb(24, 26, 33);
+const BG_POPUP: Color = Color::Rgb(32, 36, 46);
 const FG_GUTTER: Color = Color::Rgb(115, 122, 140);
 const FG_TILDE: Color = Color::Rgb(80, 85, 100);
 const FG_DIRTY: Color = Color::Rgb(240, 190, 90);
@@ -31,7 +34,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     app.layout.tab_rects.clear();
     app.layout.dialog_buttons.clear();
+    app.layout.palette_item_rects.clear();
     app.layout.file_tree_area = None;
+    app.layout.file_tree_inner = Rect::default();
 
     if area.height < 3 || area.width < 10 {
         return;
@@ -51,7 +56,20 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     render_tab_bar(frame, app, chunks[0]);
 
-    let main_area = chunks[1];
+    let body_area = chunks[1];
+    let main_area = if app.file_tree.visible && area.width >= 60 {
+        let tree_w = 26u16.min(body_area.width / 3);
+        let h_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(tree_w), Constraint::Min(1)])
+            .split(body_area);
+        app.layout.file_tree_area = Some(h_split[0]);
+        render_file_tree(frame, app, h_split[0]);
+        h_split[1]
+    } else {
+        body_area
+    };
+
     let code_area = if app.search.active && main_area.height > 2 {
         let bar_h = if app.search.replace_mode { 2 } else { 1 };
         let split = Layout::default()
@@ -71,8 +89,182 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     match app.focus {
         Focus::ConfirmDialog => render_confirm_dialog(frame, app, area),
         Focus::SaveAsPrompt => render_save_as_prompt(frame, app, area),
-        Focus::Editor | Focus::SearchBar => {}
+        Focus::Palette => render_palette_modal(frame, app, area),
+        Focus::Editor | Focus::FileTree | Focus::SearchBar => {}
     }
+}
+
+fn render_file_tree(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let border_style = if app.focus == Focus::FileTree {
+        Style::default().fg(Color::LightBlue)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let block = Block::default()
+        .title(" FILES ")
+        .borders(Borders::RIGHT)
+        .border_style(border_style)
+        .style(Style::default().bg(BG_SIDEBAR));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.layout.file_tree_inner = inner;
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    app.file_tree.ensure_visible(inner.height as usize);
+
+    let mut lines = Vec::with_capacity(inner.height as usize);
+    for row in 0..inner.height as usize {
+        let idx = app.file_tree.scroll_y + row;
+        if let Some(entry) = app.file_tree.entries.get(idx) {
+            let indent = "  ".repeat(entry.depth);
+            let icon = if entry.is_dir {
+                if entry.expanded { "▼ " } else { "▶ " }
+            } else {
+                "  "
+            };
+            let is_sel = idx == app.file_tree.selected;
+            let style = if is_sel {
+                Style::default()
+                    .bg(if app.focus == Focus::FileTree {
+                        BG_SELECTION
+                    } else {
+                        Color::Rgb(42, 46, 58)
+                    })
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if entry.is_dir {
+                Style::default().fg(Color::LightBlue)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+
+            let label = format!("{indent}{icon}{}", entry.name);
+            let clipped = clip_to_width(&label, inner.width as usize);
+            let pad = (inner.width as usize).saturating_sub(clipped.width());
+            lines.push(Line::from(Span::styled(
+                format!("{clipped}{}", " ".repeat(pad)),
+                style,
+            )));
+        } else {
+            lines.push(Line::from(""));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(BG_SIDEBAR)),
+        inner,
+    );
+}
+
+fn render_palette_modal(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if !app.palette.open {
+        return;
+    }
+
+    let modal_w = 72u16.min(area.width.saturating_sub(4)).max(24);
+    let modal_h = 17u16.min(area.height.saturating_sub(2)).max(6);
+    let popup = centered_rect(modal_w, modal_h, area);
+    frame.render_widget(Clear, popup);
+
+    let title = match app.palette.mode {
+        PaletteMode::Command => " Command Palette (F1 / Ctrl+Shift+P) ",
+        PaletteMode::QuickOpen => " Quick Open (Ctrl+P) ",
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::LightBlue))
+        .style(Style::default().bg(BG_POPUP).fg(Color::White));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 3 || inner.width < 6 {
+        return;
+    }
+
+    // Input line
+    let prompt_prefix = "> ";
+    let input_line = Line::from(vec![
+        Span::styled(prompt_prefix, Style::default().fg(Color::LightCyan).bold()),
+        Span::styled(app.palette.query.clone(), Style::default().fg(Color::White)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(input_line).style(Style::default().bg(Color::Rgb(44, 50, 66))),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+
+    // Separator
+    frame.render_widget(
+        Paragraph::new("─".repeat(inner.width as usize)).style(Style::default().fg(Color::DarkGray)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+
+    let list_y = inner.y + 2;
+    let max_rows = inner.height.saturating_sub(2) as usize;
+    app.palette.ensure_visible(max_rows);
+
+    for row in 0..max_rows {
+        let filtered_idx = app.palette.scroll_y + row;
+        let row_rect = Rect::new(inner.x, list_y + row as u16, inner.width, 1);
+        if let Some(&(item_idx, _)) = app.palette.filtered.get(filtered_idx)
+            && let Some(item) = app.palette.all_items.get(item_idx)
+        {
+            let is_sel = filtered_idx == app.palette.selected;
+            let row_style = if is_sel {
+                Style::default()
+                    .bg(BG_SELECTION)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().bg(BG_POPUP).fg(Color::Gray)
+            };
+            let detail_w = item.detail.width();
+            let avail_label = (inner.width as usize).saturating_sub(detail_w + 3);
+            let label = clip_to_width(&item.label, avail_label);
+            let pad = (inner.width as usize).saturating_sub(label.width() + detail_w + 2);
+            let line = Line::from(vec![
+                Span::styled(format!(" {label}{}", " ".repeat(pad)), row_style),
+                Span::styled(
+                    format!("{} ", item.detail),
+                    row_style.fg(if is_sel {
+                        Color::LightYellow
+                    } else {
+                        Color::DarkGray
+                    }),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(line), row_rect);
+            app.layout.palette_item_rects.push((row_rect, filtered_idx));
+        }
+    }
+
+    let before_cursor: String = app
+        .palette
+        .query
+        .chars()
+        .take(app.palette.query_cursor)
+        .collect();
+    let cx = inner.x + (prompt_prefix.width() + before_cursor.width()) as u16;
+    if cx < inner.x + inner.width {
+        frame.set_cursor_position((cx, inner.y));
+    }
+}
+
+fn clip_to_width(s: &str, max_w: usize) -> String {
+    let mut out = String::new();
+    let mut cur_w = 0usize;
+    for g in s.graphemes(true) {
+        let w = g.width();
+        if cur_w + w > max_w {
+            break;
+        }
+        out.push_str(g);
+        cur_w += w;
+    }
+    out
 }
 
 fn render_search_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -772,5 +964,24 @@ mod tests {
         assert!(screen.contains("Find:"));
         assert!(screen.contains("Repl:"));
         assert!(screen.contains("1/2"));
+    }
+
+    #[test]
+    fn renders_file_tree_and_command_palette() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::OpenCommandPalette);
+
+        let backend = TestBackend::new(90, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("FILES"));
+        assert!(screen.contains("Command Palette"));
+        assert!(screen.contains("File: Save"));
     }
 }

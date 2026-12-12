@@ -10,7 +10,9 @@ use ratatui::layout::Rect;
 use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
 use crate::clipboard::ClipboardManager;
 use crate::editor::{EditorView, SearchField, SearchState, wrapped_xy_to_position};
+use crate::file_tree::FileTree;
 use crate::input::{Action, map_key_event};
+use crate::palette::{CommandId, Palette, PalettePayload};
 
 const DOUBLE_CLICK_MS: u128 = 400;
 const STATUS_MSG_TTL: Duration = Duration::from_secs(4);
@@ -89,7 +91,9 @@ impl Tab {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Focus {
     Editor,
+    FileTree,
     SearchBar,
+    Palette,
     ConfirmDialog,
     SaveAsPrompt,
 }
@@ -130,11 +134,13 @@ pub struct UiLayout {
     pub tab_rects: Vec<(Rect, Rect)>,
     pub new_tab_rect: Rect,
     pub file_tree_area: Option<Rect>,
+    pub file_tree_inner: Rect,
     pub editor_area: Rect,
     pub gutter_width: u16,
     pub text_area: Rect,
     pub status_bar: Rect,
     pub dialog_buttons: Vec<(Rect, DialogButton)>,
+    pub palette_item_rects: Vec<(Rect, usize)>,
 }
 
 /// Top-level application state.
@@ -145,6 +151,8 @@ pub struct App {
     pub focus: Focus,
     pub clipboard: ClipboardManager,
     pub search: SearchState,
+    pub file_tree: FileTree,
+    pub palette: Palette,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub save_as: Option<SaveAsState>,
     pub status_message: Option<(String, Instant)>,
@@ -166,6 +174,7 @@ impl App {
         initial_files: Vec<PathBuf>,
         clipboard: ClipboardManager,
     ) -> Self {
+        let file_tree = FileTree::new(workspace_root.clone());
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -173,6 +182,8 @@ impl App {
             focus: Focus::Editor,
             clipboard,
             search: SearchState::default(),
+            file_tree,
+            palette: Palette::new(),
             confirm_dialog: None,
             save_as: None,
             status_message: None,
@@ -401,7 +412,14 @@ impl App {
                     }
                 }
             }
-            Focus::ConfirmDialog => {}
+            Focus::Palette => {
+                let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                let b = char_to_byte(&self.palette.query, self.palette.query_cursor);
+                self.palette.query.insert_str(b, &clean);
+                self.palette.query_cursor += clean.chars().count();
+                self.palette.update_filter();
+            }
+            Focus::FileTree | Focus::ConfirmDialog => {}
         }
     }
 
@@ -409,11 +427,135 @@ impl App {
         match self.focus {
             Focus::ConfirmDialog => self.handle_confirm_key(key),
             Focus::SaveAsPrompt => self.handle_save_as_key(key),
+            Focus::Palette => self.handle_palette_key(key),
+            Focus::FileTree => self.handle_file_tree_key(key),
             Focus::SearchBar => self.handle_search_key(key),
             Focus::Editor => {
                 if let Some(action) = map_key_event(key) {
                     self.execute_action(action);
                 }
+            }
+        }
+    }
+
+    fn handle_file_tree_key(&mut self, key: KeyEvent) {
+        if let Some(action) = map_key_event(key)
+            && matches!(
+                action,
+                Action::ToggleFileTree
+                    | Action::OpenQuickOpen
+                    | Action::OpenCommandPalette
+                    | Action::Quit
+            )
+        {
+            self.execute_action(action);
+            return;
+        }
+
+        let vh = self.layout.file_tree_inner.height.max(1) as usize;
+        match key.code {
+            KeyCode::Esc => self.focus = Focus::Editor,
+            KeyCode::Up => self.file_tree.move_up(vh),
+            KeyCode::Down => self.file_tree.move_down(vh),
+            KeyCode::Right => self.file_tree.expand_selected(vh),
+            KeyCode::Left => self.file_tree.collapse_or_parent(vh),
+            KeyCode::Enter => {
+                if let Some(path) = self.file_tree.toggle_or_open()
+                    && let Err(err) = self.open_file(&path)
+                {
+                    self.set_status(format!("Failed to open {}: {err}", path.display()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent) {
+        let max_rows = 12usize;
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            let clip = self.clipboard.paste();
+            self.handle_paste_event(&clip);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.palette.close();
+                self.focus = Focus::Editor;
+            }
+            KeyCode::Up => self.palette.move_up(max_rows),
+            KeyCode::Down => self.palette.move_down(max_rows),
+            KeyCode::Enter => {
+                let payload = self.palette.selected_payload();
+                self.palette.close();
+                self.focus = Focus::Editor;
+                if let Some(p) = payload {
+                    self.execute_palette_payload(p);
+                }
+            }
+            _ => {
+                if edit_line_input(&mut self.palette.query, &mut self.palette.query_cursor, key) {
+                    self.palette.update_filter();
+                }
+            }
+        }
+    }
+
+    pub fn execute_palette_payload(&mut self, payload: PalettePayload) {
+        match payload {
+            PalettePayload::File(path) => {
+                if let Err(err) = self.open_file(&path) {
+                    self.set_status(format!("Failed to open {}: {err}", path.display()));
+                }
+            }
+            PalettePayload::Command(cmd) => self.execute_command(cmd),
+        }
+    }
+
+    pub fn execute_command(&mut self, cmd: CommandId) {
+        match cmd {
+            CommandId::Save => self.execute_action(Action::Save),
+            CommandId::SaveAs => {
+                let idx = self.active_tab;
+                let default_name = self.tabs[idx]
+                    .doc
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| self.workspace_root.join("untitled.txt"));
+                let input = default_name.to_string_lossy().into_owned();
+                let cursor = input.chars().count();
+                self.save_as = Some(SaveAsState {
+                    tab_index: idx,
+                    input,
+                    cursor,
+                    then_action: None,
+                });
+                self.focus = Focus::SaveAsPrompt;
+            }
+            CommandId::NewTab => self.execute_action(Action::NewTab),
+            CommandId::CloseTab => self.execute_action(Action::CloseTab),
+            CommandId::Quit => self.execute_action(Action::Quit),
+            CommandId::ToggleSoftWrap => self.execute_action(Action::ToggleSoftWrap),
+            CommandId::ToggleWhitespace => self.execute_action(Action::ToggleWhitespace),
+            CommandId::ToggleFileTree => self.execute_action(Action::ToggleFileTree),
+            CommandId::ToggleLineEnding => {
+                let tab = self.active_mut();
+                let next = tab.doc.buffer.line_ending().toggle();
+                tab.doc.buffer.set_line_ending(next);
+                self.set_status(format!("Line ending: {}", next.display_name()));
+            }
+            CommandId::Find => self.execute_action(Action::OpenFind),
+            CommandId::Replace => self.execute_action(Action::OpenReplace),
+            CommandId::Undo => self.execute_action(Action::Undo),
+            CommandId::Redo => self.execute_action(Action::Redo),
+            CommandId::SelectAll => self.execute_action(Action::SelectAll),
+            CommandId::NextTab => self.execute_action(Action::NextTab),
+            CommandId::PrevTab => self.execute_action(Action::PrevTab),
+            CommandId::RefreshFileTree => {
+                self.file_tree.refresh();
+                self.set_status("Refreshed file tree");
             }
         }
     }
@@ -823,10 +965,19 @@ impl App {
                     .open(true, init, &self.tabs[self.active_tab].doc.buffer);
                 self.focus = Focus::SearchBar;
             }
-            Action::ToggleFileTree
-            | Action::OpenQuickOpen
-            | Action::OpenCommandPalette => {
-                // Wired in Step 7.
+            Action::ToggleFileTree => {
+                self.file_tree.toggle_visible();
+                if !self.file_tree.visible && self.focus == Focus::FileTree {
+                    self.focus = Focus::Editor;
+                }
+            }
+            Action::OpenQuickOpen => {
+                self.palette.open_files(&self.workspace_root);
+                self.focus = Focus::Palette;
+            }
+            Action::OpenCommandPalette => {
+                self.palette.open_commands();
+                self.focus = Focus::Palette;
             }
         }
     }
@@ -868,12 +1019,44 @@ impl App {
             return;
         }
 
-        if !matches!(self.focus, Focus::Editor | Focus::SearchBar) {
+        if self.focus == Focus::Palette {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                for (rect, filtered_idx) in self.layout.palette_item_rects.clone() {
+                    if rect_contains(rect, x, y) {
+                        self.palette.selected = filtered_idx;
+                        let payload = self.palette.selected_payload();
+                        self.palette.close();
+                        self.focus = Focus::Editor;
+                        if let Some(p) = payload {
+                            self.execute_palette_payload(p);
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if !matches!(self.focus, Focus::Editor | Focus::SearchBar | Focus::FileTree) {
             return;
         }
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(tree_area) = self.layout.file_tree_area
+                    && rect_contains(tree_area, x, y)
+                {
+                    self.focus = Focus::FileTree;
+                    if rect_contains(self.layout.file_tree_inner, x, y) {
+                        let rel_y = (y - self.layout.file_tree_inner.y) as usize;
+                        if let Some(path) = self.file_tree.click_row(rel_y)
+                            && let Err(err) = self.open_file(&path)
+                        {
+                            self.set_status(format!("Failed to open {}: {err}", path.display()));
+                        }
+                    }
+                    return;
+                }
                 if rect_contains(self.layout.text_area, x, y) {
                     self.focus = Focus::Editor;
                 }
@@ -938,6 +1121,14 @@ impl App {
                 self.dragging_selection = false;
             }
             MouseEventKind::ScrollUp => {
+                if self
+                    .layout
+                    .file_tree_area
+                    .is_some_and(|r| rect_contains(r, x, y))
+                {
+                    self.file_tree.scroll_y = self.file_tree.scroll_y.saturating_sub(3);
+                    return;
+                }
                 let vw = self.layout.text_area.width as usize;
                 let tab = self.active_mut();
                 if tab.view.soft_wrap && vw > 0 {
@@ -947,6 +1138,15 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown => {
+                if self
+                    .layout
+                    .file_tree_area
+                    .is_some_and(|r| rect_contains(r, x, y))
+                {
+                    let max_idx = self.file_tree.entries.len().saturating_sub(1);
+                    self.file_tree.scroll_y = (self.file_tree.scroll_y + 3).min(max_idx);
+                    return;
+                }
                 let vw = self.layout.text_area.width as usize;
                 let tab = self.active_mut();
                 if tab.view.soft_wrap && vw > 0 {
