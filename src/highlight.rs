@@ -1,0 +1,475 @@
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::Path;
+
+use ratatui::style::{Color, Modifier, Style};
+use ropey::Rope;
+use tree_sitter::{
+    InputEdit, Language, Node, Parser, Point, Query, QueryCursor, StreamingIterator, TextProvider,
+    Tree,
+};
+
+use crate::buffer::BufferEdit;
+
+/// Supported syntax highlighting languages for Phase 1.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum LanguageId {
+    Rust,
+    Toml,
+    Json,
+    Markdown,
+    Python,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    PlainText,
+}
+
+impl LanguageId {
+    pub fn from_path(path: &Path) -> Self {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return Self::PlainText;
+        };
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => Self::Rust,
+            "toml" => Self::Toml,
+            "json" => Self::Json,
+            "md" | "markdown" => Self::Markdown,
+            "py" | "pyw" => Self::Python,
+            "js" | "mjs" | "cjs" | "jsx" => Self::JavaScript,
+            "ts" | "mts" | "cts" => Self::TypeScript,
+            "tsx" => Self::Tsx,
+            _ => Self::PlainText,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Toml => "TOML",
+            Self::Json => "JSON",
+            Self::Markdown => "Markdown",
+            Self::Python => "Python",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
+            Self::PlainText => "Plain Text",
+        }
+    }
+
+    fn tree_sitter_config(self) -> Option<(Language, String)> {
+        match self {
+            Self::Rust => Some((
+                tree_sitter_rust::LANGUAGE.into(),
+                tree_sitter_rust::HIGHLIGHTS_QUERY.to_string(),
+            )),
+            Self::Toml => Some((
+                tree_sitter_toml_ng::LANGUAGE.into(),
+                tree_sitter_toml_ng::HIGHLIGHTS_QUERY.to_string(),
+            )),
+            Self::Json => Some((
+                tree_sitter_json::LANGUAGE.into(),
+                tree_sitter_json::HIGHLIGHTS_QUERY.to_string(),
+            )),
+            Self::Markdown => Some((
+                tree_sitter_md::LANGUAGE.into(),
+                tree_sitter_md::HIGHLIGHT_QUERY_BLOCK.to_string(),
+            )),
+            Self::Python => Some((
+                tree_sitter_python::LANGUAGE.into(),
+                tree_sitter_python::HIGHLIGHTS_QUERY.to_string(),
+            )),
+            Self::JavaScript => Some((
+                tree_sitter_javascript::LANGUAGE.into(),
+                tree_sitter_javascript::HIGHLIGHT_QUERY.to_string(),
+            )),
+            Self::TypeScript => Some((
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                format!(
+                    "{}\n{}",
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                    tree_sitter_typescript::HIGHLIGHTS_QUERY
+                ),
+            )),
+            Self::Tsx => Some((
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                format!(
+                    "{}\n{}",
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                    tree_sitter_typescript::HIGHLIGHTS_QUERY
+                ),
+            )),
+            Self::PlainText => None,
+        }
+    }
+}
+
+struct RopeTextProvider<'a>(&'a Rope);
+
+impl<'a> TextProvider<&'a [u8]> for RopeTextProvider<'a> {
+    type I = std::iter::Map<ropey::iter::Chunks<'a>, fn(&'a str) -> &'a [u8]>;
+
+    fn text(&mut self, node: Node) -> Self::I {
+        let len = self.0.len_bytes();
+        let range = node.byte_range();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        self.0
+            .byte_slice(start..end)
+            .chunks()
+            .map(str::as_bytes as fn(&'a str) -> &'a [u8])
+    }
+}
+
+/// Incremental tree-sitter syntax highlighter bound to a document's `Rope`.
+pub struct Highlighter {
+    language: LanguageId,
+    parser: Option<Parser>,
+    tree: Option<Tree>,
+    query: Option<Query>,
+    capture_styles: Vec<Style>,
+}
+
+impl std::fmt::Debug for Highlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Highlighter")
+            .field("language", &self.language)
+            .field("has_tree", &self.tree.is_some())
+            .finish()
+    }
+}
+
+impl Default for Highlighter {
+    fn default() -> Self {
+        Self::new(LanguageId::PlainText)
+    }
+}
+
+impl Highlighter {
+    pub fn new(language: LanguageId) -> Self {
+        let Some((ts_lang, query_src)) = language.tree_sitter_config() else {
+            return Self {
+                language,
+                parser: None,
+                tree: None,
+                query: None,
+                capture_styles: Vec::new(),
+            };
+        };
+
+        let mut parser = Parser::new();
+        if parser.set_language(&ts_lang).is_err() {
+            return Self {
+                language: LanguageId::PlainText,
+                parser: None,
+                tree: None,
+                query: None,
+                capture_styles: Vec::new(),
+            };
+        }
+
+        // Compile highlight query; for TypeScript/TSX, fall back to TS-only query if
+        // combined JS+TS query has an incompatible pattern.
+        let query = Query::new(&ts_lang, &query_src).ok().or_else(|| {
+            if matches!(language, LanguageId::TypeScript | LanguageId::Tsx) {
+                Query::new(&ts_lang, tree_sitter_typescript::HIGHLIGHTS_QUERY).ok()
+            } else {
+                None
+            }
+        });
+
+        let capture_styles = query
+            .as_ref()
+            .map(|q| {
+                q.capture_names()
+                    .iter()
+                    .map(|name| style_for_capture(name))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            language,
+            parser: Some(parser),
+            tree: None,
+            query,
+            capture_styles,
+        }
+    }
+
+    pub fn from_path(path: &Path, rope: &Rope) -> Self {
+        let mut h = Self::new(LanguageId::from_path(path));
+        h.parse_full(rope);
+        h
+    }
+
+    pub fn language(&self) -> LanguageId {
+        self.language
+    }
+
+    /// Reconfigures language if the file path changed (e.g. Save As) and re-parses.
+    pub fn set_language_from_path(&mut self, path: &Path, rope: &Rope) {
+        let next = LanguageId::from_path(path);
+        if next != self.language {
+            *self = Self::from_path(path, rope);
+        }
+    }
+
+    /// Parses the entire rope from scratch.
+    pub fn parse_full(&mut self, rope: &Rope) {
+        let Some(parser) = self.parser.as_mut() else {
+            return;
+        };
+        self.tree = parse_rope(parser, rope, None);
+    }
+
+    /// Incrementally updates the syntax tree using `BufferEdit`s and re-parses.
+    pub fn apply_edits(&mut self, edits: &[BufferEdit], rope: &Rope) {
+        if edits.is_empty() {
+            return;
+        }
+        let Some(parser) = self.parser.as_mut() else {
+            return;
+        };
+        if let Some(tree) = self.tree.as_mut() {
+            for e in edits {
+                tree.edit(&InputEdit {
+                    start_byte: e.start_byte,
+                    old_end_byte: e.old_end_byte,
+                    new_end_byte: e.new_end_byte,
+                    start_position: Point {
+                        row: e.start_point.row,
+                        column: e.start_point.col_byte,
+                    },
+                    old_end_position: Point {
+                        row: e.old_end_point.row,
+                        column: e.old_end_point.col_byte,
+                    },
+                    new_end_position: Point {
+                        row: e.new_end_point.row,
+                        column: e.new_end_point.col_byte,
+                    },
+                });
+            }
+            self.tree = parse_rope(parser, rope, Some(tree));
+        } else {
+            self.tree = parse_rope(parser, rope, None);
+        }
+    }
+
+    /// Queries highlight spans `(char_range_in_line, Style)` for visible lines
+    /// `[start_line, end_line)`.
+    pub fn highlight_lines(
+        &self,
+        rope: &Rope,
+        start_line: usize,
+        end_line: usize,
+    ) -> HashMap<usize, Vec<(Range<usize>, Style)>> {
+        let mut result: HashMap<usize, Vec<(Range<usize>, Style)>> = HashMap::new();
+        let (Some(tree), Some(query)) = (&self.tree, &self.query) else {
+            return result;
+        };
+
+        let total_lines = rope.len_lines();
+        if start_line >= end_line || start_line >= total_lines {
+            return result;
+        }
+        let clamped_end = end_line.min(total_lines);
+        let start_byte = rope.line_to_byte(start_line);
+        let end_byte = if clamped_end < total_lines {
+            rope.line_to_byte(clamped_end)
+        } else {
+            rope.len_bytes()
+        };
+
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(start_byte..end_byte);
+        let mut captures = cursor.captures(query, tree.root_node(), RopeTextProvider(rope));
+
+        while let Some((m, capture_idx)) = captures.next() {
+            let capture = m.captures()[*capture_idx];
+            let style = self
+                .capture_styles
+                .get(capture.index as usize)
+                .copied()
+                .unwrap_or_default();
+            if style == Style::default() {
+                continue;
+            }
+
+            let node = capture.node;
+            let sp = node.start_position();
+            let ep = node.end_position();
+            let first_row = sp.row.max(start_line);
+            let last_row = ep.row.min(clamped_end.saturating_sub(1));
+
+            for row in first_row..=last_row {
+                let line_slice = rope.line(row);
+                let line_str = line_slice.to_string();
+                let trimmed = line_str.trim_end_matches(['\r', '\n']);
+
+                let sb = if row == sp.row { sp.column } else { 0 };
+                let eb = if row == ep.row {
+                    ep.column
+                } else {
+                    trimmed.len()
+                };
+
+                let sb_clamped = clamp_to_char_boundary(trimmed, sb);
+                let eb_clamped = clamp_to_char_boundary(trimmed, eb);
+                if sb_clamped >= eb_clamped {
+                    continue;
+                }
+
+                let start_col = trimmed[..sb_clamped].chars().count();
+                let end_col = start_col + trimmed[sb_clamped..eb_clamped].chars().count();
+                if start_col < end_col {
+                    result.entry(row).or_default().push((start_col..end_col, style));
+                }
+            }
+        }
+
+        result
+    }
+}
+
+fn parse_rope(parser: &mut Parser, rope: &Rope, old_tree: Option<&Tree>) -> Option<Tree> {
+    let total_bytes = rope.len_bytes();
+    let mut cb = |byte_idx: usize, _point: Point| -> &[u8] {
+        if byte_idx >= total_bytes {
+            &[]
+        } else {
+            let (chunk, chunk_byte, _, _) = rope.chunk_at_byte(byte_idx);
+            &chunk.as_bytes()[byte_idx - chunk_byte..]
+        }
+    };
+    parser.parse_with_options(&mut cb, old_tree, None)
+}
+
+fn clamp_to_char_boundary(s: &str, mut byte_idx: usize) -> usize {
+    byte_idx = byte_idx.min(s.len());
+    while byte_idx > 0 && !s.is_char_boundary(byte_idx) {
+        byte_idx -= 1;
+    }
+    byte_idx
+}
+
+/// Maps tree-sitter capture names to readable terminal colors.
+pub fn style_for_capture(name: &str) -> Style {
+    if name.starts_with("comment") {
+        Style::default()
+            .fg(Color::Rgb(110, 120, 140))
+            .add_modifier(Modifier::ITALIC)
+    } else if name.starts_with("string") {
+        Style::default().fg(Color::Rgb(152, 195, 121))
+    } else if name.starts_with("keyword") {
+        Style::default().fg(Color::Rgb(198, 120, 221))
+    } else if name.starts_with("function.macro") || name.starts_with("macro") {
+        Style::default().fg(Color::Rgb(86, 182, 194))
+    } else if name.starts_with("function") {
+        Style::default().fg(Color::Rgb(97, 175, 239))
+    } else if name.starts_with("type") || name.starts_with("constructor") {
+        Style::default().fg(Color::Rgb(229, 192, 123))
+    } else if name.starts_with("number")
+        || name.starts_with("float")
+        || name.starts_with("boolean")
+        || name.starts_with("constant")
+    {
+        Style::default().fg(Color::Rgb(209, 154, 102))
+    } else if name.starts_with("attribute") || name.starts_with("label") {
+        Style::default().fg(Color::Rgb(229, 192, 123))
+    } else if name.starts_with("property") || name.starts_with("field") {
+        Style::default().fg(Color::Rgb(224, 108, 117))
+    } else if name.starts_with("variable.parameter") {
+        Style::default().fg(Color::Rgb(224, 145, 117))
+    } else if name.starts_with("variable.builtin") {
+        Style::default().fg(Color::Rgb(224, 108, 117))
+    } else if name.starts_with("operator") {
+        Style::default().fg(Color::Rgb(86, 182, 194))
+    } else if name.starts_with("punctuation") {
+        Style::default().fg(Color::Rgb(171, 178, 191))
+    } else if name.starts_with("markup.heading") || name.starts_with("text.title") {
+        Style::default()
+            .fg(Color::Rgb(224, 108, 117))
+            .add_modifier(Modifier::BOLD)
+    } else if name.starts_with("markup.bold") || name.starts_with("text.strong") {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else if name.starts_with("markup.italic") || name.starts_with("text.emphasis") {
+        Style::default().add_modifier(Modifier::ITALIC)
+    } else if name.starts_with("markup.raw") || name.starts_with("text.literal") {
+        Style::default().fg(Color::Rgb(152, 195, 121))
+    } else if name.starts_with("markup.link") || name.starts_with("text.uri") {
+        Style::default()
+            .fg(Color::Rgb(97, 175, 239))
+            .add_modifier(Modifier::UNDERLINED)
+    } else if name.starts_with("tag") {
+        Style::default().fg(Color::Rgb(224, 108, 117))
+    } else {
+        Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::{Position, TextBuffer};
+
+    #[test]
+    fn all_supported_languages_compile_parsers_and_queries() {
+        let langs = [
+            LanguageId::Rust,
+            LanguageId::Toml,
+            LanguageId::Json,
+            LanguageId::Markdown,
+            LanguageId::Python,
+            LanguageId::JavaScript,
+            LanguageId::TypeScript,
+            LanguageId::Tsx,
+        ];
+        for lang in langs {
+            let h = Highlighter::new(lang);
+            assert!(h.parser.is_some(), "parser missing for {lang:?}");
+            assert!(h.query.is_some(), "query failed to compile for {lang:?}");
+        }
+    }
+
+    #[test]
+    fn highlights_rust_json_python_markdown_and_ts() {
+        let cases = [
+            ("main.rs", "fn main() {\n    let s = \"こんにちは\";\n}"),
+            ("config.toml", "[package]\nname = \"demo\""),
+            ("data.json", "{\"ok\": true, \"num\": 42}"),
+            ("README.md", "# Title\n\n`code`"),
+            ("app.py", "def hello(x):\n    return x + 1"),
+            ("index.js", "function f(a) { return 'hi'; }"),
+            ("index.ts", "const x: number = 10;"),
+            ("App.tsx", "export const App = () => <div />;"),
+        ];
+
+        for (file, code) in cases {
+            let rope = Rope::from_str(code);
+            let h = Highlighter::from_path(Path::new(file), &rope);
+            let spans = h.highlight_lines(&rope, 0, rope.len_lines());
+            assert!(
+                !spans.is_empty(),
+                "expected highlight spans for {file}, got none"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_edit_matches_full_reparse() {
+        let mut buf = TextBuffer::from_str("fn main() {\n    let x = 1;\n}");
+        let mut inc = Highlighter::from_path(Path::new("main.rs"), buf.rope());
+
+        buf.set_cursor(Position::new(1, 12));
+        let edits = buf.insert_str("\"hello\"");
+        inc.apply_edits(&edits, buf.rope());
+
+        let full = Highlighter::from_path(Path::new("main.rs"), buf.rope());
+        let inc_spans = inc.highlight_lines(buf.rope(), 0, buf.len_lines());
+        let full_spans = full.highlight_lines(buf.rope(), 0, buf.len_lines());
+
+        assert_eq!(inc_spans, full_spans);
+    }
+}

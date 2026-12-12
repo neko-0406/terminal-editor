@@ -11,18 +11,20 @@ use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
 use crate::clipboard::ClipboardManager;
 use crate::editor::{EditorView, SearchField, SearchState, wrapped_xy_to_position};
 use crate::file_tree::FileTree;
+use crate::highlight::Highlighter;
 use crate::input::{Action, map_key_event};
 use crate::palette::{CommandId, Palette, PalettePayload};
 
 const DOUBLE_CLICK_MS: u128 = 400;
 const STATUS_MSG_TTL: Duration = Duration::from_secs(4);
 
-/// Represents an open document (buffer + file path), separated from `EditorView`
-/// to keep future multi-pane splits and LSP diagnostics decoupled.
+/// Represents an open document (buffer + file path + syntax highlighter), separated from
+/// `EditorView` to keep future multi-pane splits and LSP diagnostics decoupled.
 #[derive(Debug)]
 pub struct Document {
     pub path: Option<PathBuf>,
     pub buffer: TextBuffer,
+    pub highlighter: Highlighter,
 }
 
 impl Document {
@@ -30,14 +32,17 @@ impl Document {
         Self {
             path: None,
             buffer: TextBuffer::new(),
+            highlighter: Highlighter::default(),
         }
     }
 
     pub fn from_file(path: PathBuf) -> Result<Self> {
         let buffer = TextBuffer::from_file(&path)?;
+        let highlighter = Highlighter::from_path(&path, buffer.rope());
         Ok(Self {
             path: Some(path),
             buffer,
+            highlighter,
         })
     }
 
@@ -50,25 +55,7 @@ impl Document {
     }
 
     pub fn language_label(&self) -> &'static str {
-        let Some(ext) = self
-            .path
-            .as_deref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-        else {
-            return "Plain Text";
-        };
-        match ext.to_ascii_lowercase().as_str() {
-            "rs" => "Rust",
-            "toml" => "TOML",
-            "json" => "JSON",
-            "md" | "markdown" => "Markdown",
-            "py" => "Python",
-            "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
-            "ts" => "TypeScript",
-            "tsx" => "TSX",
-            _ => "Plain Text",
-        }
+        self.highlighter.language().display_name()
     }
 }
 
@@ -247,6 +234,7 @@ impl App {
             Document::from_file(path.to_path_buf())?
         } else {
             let mut d = Document::new_empty();
+            d.highlighter = Highlighter::from_path(path, d.buffer.rope());
             d.path = Some(path.to_path_buf());
             d
         };
@@ -755,11 +743,13 @@ impl App {
                 if state.tab_index < self.tabs.len() {
                     match self.tabs[state.tab_index].doc.buffer.save_to_file(&path) {
                         Ok(()) => {
-                            self.tabs[state.tab_index].doc.path = Some(path);
-                            self.set_status(format!(
-                                "Saved {}",
-                                self.tabs[state.tab_index].doc.title()
-                            ));
+                            let tab = &mut self.tabs[state.tab_index];
+                            tab.doc
+                                .highlighter
+                                .set_language_from_path(&path, tab.doc.buffer.rope());
+                            tab.doc.path = Some(path);
+                            let title = tab.doc.title();
+                            self.set_status(format!("Saved {title}"));
                             if let Some(then_action) = state.then_action {
                                 self.finish_confirm_action(then_action, state.tab_index);
                             }
@@ -983,10 +973,14 @@ impl App {
     }
 
     fn on_buffer_edits(&mut self, edits: &[BufferEdit]) {
-        if !edits.is_empty() && self.search.active {
-            let cur = self.tabs[self.active_tab].doc.buffer.cursor();
-            self.search
-                .update_matches(&self.tabs[self.active_tab].doc.buffer, cur);
+        if edits.is_empty() {
+            return;
+        }
+        let doc = &mut self.tabs[self.active_tab].doc;
+        doc.highlighter.apply_edits(edits, doc.buffer.rope());
+        if self.search.active {
+            let cur = doc.buffer.cursor();
+            self.search.update_matches(&doc.buffer, cur);
         }
     }
 

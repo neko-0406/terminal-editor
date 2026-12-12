@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -430,6 +432,11 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let cursor = buf.cursor();
     let show_ws = tab.view.show_whitespace;
     let search = &app.search;
+    let visible_end_line = (tab.view.scroll_y + area.height as usize).min(total_lines);
+    let syntax_map =
+        tab.doc
+            .highlighter
+            .highlight_lines(buf.rope(), tab.view.scroll_y, visible_end_line);
 
     let mut lines_out = Vec::with_capacity(area.height as usize);
     if tab.view.soft_wrap && text_width > 0 {
@@ -460,6 +467,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     Span::styled("│ ", Style::default().fg(Color::DarkGray)),
                 ];
                 let seg_slice = slice_chars(&line_text, seg.start_char, seg.end_char);
+                let line_syntax = syntax_map.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
                 let content_spans = build_segment_spans(
                     seg_slice,
                     line_idx,
@@ -471,6 +479,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     sel_range,
                     bracket_pair,
                     search,
+                    line_syntax,
                 );
                 spans.extend(content_spans);
                 lines_out.push(Line::from(spans));
@@ -525,6 +534,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             ];
 
             let line_text = buf.line_str(line_idx);
+            let line_syntax = syntax_map.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
             let content_spans = build_segment_spans(
                 &line_text,
                 line_idx,
@@ -536,6 +546,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 sel_range,
                 bracket_pair,
                 search,
+                line_syntax,
             );
             spans.extend(content_spans);
             lines_out.push(Line::from(spans));
@@ -578,6 +589,7 @@ fn build_segment_spans(
     sel_range: Option<(Position, Position)>,
     bracket_pair: Option<(Position, Position)>,
     search: &SearchState,
+    syntax_spans: &[(Range<usize>, Style)],
 ) -> Vec<Span<'static>> {
     if viewport_width == 0 {
         return Vec::new();
@@ -615,7 +627,7 @@ fn build_segment_spans(
 
         let pos = Position::new(line_idx, char_col);
         let (ws_text, is_ws) = render_grapheme_display(g, vcol, tab_width, show_whitespace);
-        let mut style = cell_style(pos, sel_range, bracket_pair, search);
+        let mut style = cell_style(pos, sel_range, bracket_pair, search, syntax_spans);
         if is_ws {
             style = style.fg(FG_WHITESPACE);
         }
@@ -662,8 +674,14 @@ fn cell_style(
     sel_range: Option<(Position, Position)>,
     bracket_pair: Option<(Position, Position)>,
     search: &SearchState,
+    syntax_spans: &[(Range<usize>, Style)],
 ) -> Style {
-    let mut style = Style::default();
+    let mut style = syntax_spans
+        .iter()
+        .rev()
+        .find(|(range, _)| range.contains(&pos.col))
+        .map(|(_, s)| *s)
+        .unwrap_or_default();
     if search.active && !search.matches.is_empty() {
         for (idx, m) in search.matches.iter().enumerate() {
             if pos >= m.start && pos < m.end {

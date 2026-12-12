@@ -168,7 +168,7 @@ impl Palette {
             }
         }
 
-        items.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+        items.sort_by_key(|a| a.label.to_lowercase());
         self.all_items = items;
         self.update_filter();
     }
