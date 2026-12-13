@@ -44,6 +44,8 @@ pub enum Action {
     OpenReplace,
     ToggleSoftWrap,
     ToggleWhitespace,
+    FormatMarkdown,
+    OpenMarkdownSettings,
     Escape,
 }
 
@@ -81,6 +83,7 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
                     ('n', false) => return Some(Action::NewTab),
                     ('w', false) => return Some(Action::CloseTab),
                     ('q', false) => return Some(Action::Quit),
+                    (',', false) => return Some(Action::OpenMarkdownSettings),
                     _ => {}
                 }
             }
@@ -96,9 +99,13 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
 
     if alt && !ctrl {
         if let KeyCode::Char(c) = key.code {
+            if c == 'F' || (c.eq_ignore_ascii_case(&'f') && shift) {
+                return Some(Action::FormatMarkdown);
+            }
             match c.to_ascii_lowercase() {
                 'z' => return Some(Action::ToggleSoftWrap),
                 'w' => return Some(Action::ToggleWhitespace),
+                ',' => return Some(Action::OpenMarkdownSettings),
                 _ => {}
             }
         }
@@ -205,6 +212,25 @@ mod tests {
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT
             )),
             Some(Action::Redo)
+        );
+        assert_eq!(
+            map_key_event(key(
+                KeyCode::Char('f'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            Some(Action::FormatMarkdown)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('F'), KeyModifiers::ALT)),
+            Some(Action::FormatMarkdown)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char(','), KeyModifiers::CONTROL)),
+            Some(Action::OpenMarkdownSettings)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char(','), KeyModifiers::ALT)),
+            Some(Action::OpenMarkdownSettings)
         );
     }
 }

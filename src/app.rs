@@ -9,10 +9,12 @@ use ratatui::layout::Rect;
 
 use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
 use crate::clipboard::ClipboardManager;
+use crate::config::{AppConfig, MarkdownFormatConfig};
 use crate::editor::{EditorView, SearchField, SearchState, wrapped_xy_to_position};
 use crate::file_tree::FileTree;
-use crate::highlight::Highlighter;
+use crate::highlight::{Highlighter, LanguageId};
 use crate::input::{Action, map_key_event};
+use crate::markdown::{format_markdown_buffer, format_table_at_line};
 use crate::palette::{CommandId, Palette, PalettePayload};
 
 const DOUBLE_CLICK_MS: u128 = 400;
@@ -83,6 +85,7 @@ pub enum Focus {
     Palette,
     ConfirmDialog,
     SaveAsPrompt,
+    MarkdownSettings,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -128,6 +131,8 @@ pub struct UiLayout {
     pub status_bar: Rect,
     pub dialog_buttons: Vec<(Rect, DialogButton)>,
     pub palette_item_rects: Vec<(Rect, usize)>,
+    pub settings_popup: Option<Rect>,
+    pub settings_item_rects: Vec<(Rect, usize)>,
 }
 
 /// Top-level application state.
@@ -142,6 +147,9 @@ pub struct App {
     pub palette: Palette,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub save_as: Option<SaveAsState>,
+    pub config: AppConfig,
+    pub settings_selected: usize,
+    persist_config: bool,
     pub status_message: Option<(String, Instant)>,
     pub should_quit: bool,
     pub dragging_selection: bool,
@@ -152,7 +160,10 @@ pub struct App {
 impl App {
     /// Creates an `App` rooted at `workspace_root` with the provided initial files.
     pub fn new(workspace_root: PathBuf, initial_files: Vec<PathBuf>) -> Self {
-        Self::with_clipboard(workspace_root, initial_files, ClipboardManager::new())
+        let mut app = Self::with_clipboard(workspace_root, initial_files, ClipboardManager::new());
+        app.config = AppConfig::load_default();
+        app.persist_config = true;
+        app
     }
 
     /// Creates an `App` with an explicit `ClipboardManager` (useful for tests).
@@ -173,6 +184,9 @@ impl App {
             palette: Palette::new(),
             confirm_dialog: None,
             save_as: None,
+            config: AppConfig::default(),
+            settings_selected: 0,
+            persist_config: false,
             status_message: None,
             should_quit: false,
             dragging_selection: false,
@@ -328,6 +342,7 @@ impl App {
             return false;
         }
         if let Some(path) = self.tabs[tab_idx].doc.path.clone() {
+            self.maybe_format_markdown_on_save(tab_idx, &path);
             match self.tabs[tab_idx].doc.buffer.save_to_file(&path) {
                 Ok(()) => {
                     self.set_status(format!("Saved {}", self.tabs[tab_idx].doc.title()));
@@ -407,7 +422,7 @@ impl App {
                 self.palette.query_cursor += clean.chars().count();
                 self.palette.update_filter();
             }
-            Focus::FileTree | Focus::ConfirmDialog => {}
+            Focus::FileTree | Focus::ConfirmDialog | Focus::MarkdownSettings => {}
         }
     }
 
@@ -415,6 +430,7 @@ impl App {
         match self.focus {
             Focus::ConfirmDialog => self.handle_confirm_key(key),
             Focus::SaveAsPrompt => self.handle_save_as_key(key),
+            Focus::MarkdownSettings => self.handle_settings_key(key),
             Focus::Palette => self.handle_palette_key(key),
             Focus::FileTree => self.handle_file_tree_key(key),
             Focus::SearchBar => self.handle_search_key(key),
@@ -545,6 +561,90 @@ impl App {
                 self.file_tree.refresh();
                 self.set_status("Refreshed file tree");
             }
+            CommandId::FormatMarkdown => self.execute_action(Action::FormatMarkdown),
+            CommandId::OpenMarkdownSettings => self.execute_action(Action::OpenMarkdownSettings),
+        }
+    }
+
+    fn maybe_format_markdown_on_save(&mut self, tab_idx: usize, path: &Path) {
+        if !self.config.markdown.format_on_save || tab_idx >= self.tabs.len() {
+            return;
+        }
+        let is_md = self.tabs[tab_idx].doc.highlighter.language() == LanguageId::Markdown
+            || LanguageId::from_path(path) == LanguageId::Markdown;
+        if !is_md {
+            return;
+        }
+        let report = {
+            let tab = &mut self.tabs[tab_idx];
+            format_markdown_buffer(&mut tab.doc.buffer, &self.config.markdown)
+        };
+        if !report.edits.is_empty() {
+            let doc = &mut self.tabs[tab_idx].doc;
+            doc.highlighter.apply_edits(&report.edits, doc.buffer.rope());
+        }
+    }
+
+    /// Formats the active buffer according to `self.config.markdown`.
+    pub fn format_markdown(&mut self) {
+        let report = {
+            let tab = &mut self.tabs[self.active_tab];
+            format_markdown_buffer(&mut tab.doc.buffer, &self.config.markdown)
+        };
+        if !report.edits.is_empty() {
+            self.on_buffer_edits(&report.edits);
+            self.ensure_active_cursor_visible();
+        }
+        match (report.tables_formatted, report.lines_normalized) {
+            (0, 0) => self.set_status("Markdown: already formatted"),
+            (t, 0) => self.set_status(format!("Formatted {t} Markdown table(s)")),
+            (0, l) => self.set_status(format!("Normalized {l} Markdown line(s)")),
+            (t, l) => self.set_status(format!(
+                "Formatted {t} table(s), normalized {l} line(s)"
+            )),
+        }
+    }
+
+    pub fn open_markdown_settings(&mut self) {
+        if self.settings_selected >= MarkdownFormatConfig::CHECKLIST_COUNT {
+            self.settings_selected = 0;
+        }
+        self.focus = Focus::MarkdownSettings;
+    }
+
+    pub fn close_markdown_settings(&mut self) {
+        self.focus = Focus::Editor;
+        self.set_status("Markdown format settings saved");
+    }
+
+    pub fn toggle_markdown_setting(&mut self, index: usize) {
+        self.config.markdown.toggle_item(index);
+        if self.persist_config
+            && let Err(err) = self.config.save_default()
+        {
+            self.set_status(format!("Failed to save settings: {err}"));
+        }
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        let count = MarkdownFormatConfig::CHECKLIST_COUNT;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_markdown_settings(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.settings_selected > 0 {
+                    self.settings_selected -= 1;
+                } else {
+                    self.settings_selected = count.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.settings_selected = (self.settings_selected + 1) % count;
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                let idx = self.settings_selected;
+                self.toggle_markdown_setting(idx);
+            }
+            _ => {}
         }
     }
 
@@ -840,9 +940,26 @@ impl App {
                 self.ensure_active_cursor_visible();
             }
             Action::NewLine => {
-                let tab = self.active_mut();
-                let edits = tab.view.insert_newline_auto_indent(&mut tab.doc.buffer);
+                let prev_line = self.active().doc.buffer.cursor().line;
+                let is_md = self.active().doc.highlighter.language() == LanguageId::Markdown;
+                let edits = {
+                    let tab = self.active_mut();
+                    tab.view.insert_newline_auto_indent(&mut tab.doc.buffer)
+                };
                 self.on_buffer_edits(&edits);
+                if is_md
+                    && self.config.markdown.format_on_enter
+                    && self.config.markdown.format_tables
+                {
+                    let report = format_table_at_line(
+                        &mut self.tabs[self.active_tab].doc.buffer,
+                        prev_line,
+                        &self.config.markdown,
+                    );
+                    if !report.edits.is_empty() {
+                        self.on_buffer_edits(&report.edits);
+                    }
+                }
                 self.ensure_active_cursor_visible();
             }
             Action::Backspace => {
@@ -969,6 +1086,8 @@ impl App {
                 self.palette.open_commands();
                 self.focus = Focus::Palette;
             }
+            Action::FormatMarkdown => self.format_markdown(),
+            Action::OpenMarkdownSettings => self.open_markdown_settings(),
         }
     }
 
@@ -1026,6 +1145,24 @@ impl App {
                         }
                         return;
                     }
+                }
+            }
+            return;
+        }
+
+        if self.focus == Focus::MarkdownSettings {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                for (rect, idx) in self.layout.settings_item_rects.clone() {
+                    if rect_contains(rect, x, y) {
+                        self.settings_selected = idx;
+                        self.toggle_markdown_setting(idx);
+                        return;
+                    }
+                }
+                if let Some(popup) = self.layout.settings_popup
+                    && !rect_contains(popup, x, y)
+                {
+                    self.close_markdown_settings();
                 }
             }
             return;
@@ -1324,5 +1461,101 @@ mod tests {
         );
         app.execute_action(Action::Quit);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn settings_modal_toggles_checklist_and_closes_on_esc() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::OpenMarkdownSettings);
+        assert_eq!(app.focus, Focus::MarkdownSettings);
+        assert_eq!(app.settings_selected, 0);
+        assert!(app.config.markdown.format_tables);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(!app.config.markdown.format_tables);
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.settings_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.config.markdown.format_all_tables);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Editor);
+    }
+
+    #[test]
+    fn format_markdown_action_formats_table_and_updates_highlighter() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("terminal_editor_app_fmt_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md_path = dir.join("note.md");
+        std::fs::write(&md_path, "| 項目 | 値 |\n| --- | ---: |\n| テスト | 42 |\n").unwrap();
+
+        let mut app = App::with_clipboard(
+            dir.clone(),
+            vec![md_path.clone()],
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::FormatMarkdown);
+
+        let text = app.active().doc.buffer.to_string_with_line_ending();
+        assert_eq!(
+            text,
+            "| 項目   |   値 |\n| ------ | ---: |\n| テスト |   42 |\n"
+        );
+        assert!(app.active().doc.buffer.is_dirty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_on_enter_and_format_on_save_respect_checklist_flags() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("terminal_editor_app_auto_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md_path = dir.join("table.md");
+        let initial = "| a | b |\n| - | - |\n| 1234 | 5 |";
+        std::fs::write(&md_path, initial).unwrap();
+
+        let mut app = App::with_clipboard(
+            dir.clone(),
+            vec![md_path.clone()],
+            ClipboardManager::in_memory(),
+        );
+        // Default: format_on_enter = false, format_on_save = false
+        app.active_mut().doc.buffer.set_cursor(Position::new(2, 12));
+        app.execute_action(Action::NewLine);
+        assert!(app.active().doc.buffer.line_str(0).starts_with("| a | b |"));
+
+        // Enable format_on_enter
+        app.config.markdown.format_on_enter = true;
+        app.active_mut().doc.buffer.set_cursor(Position::new(2, 12));
+        app.execute_action(Action::NewLine);
+        assert_eq!(app.active().doc.buffer.line_str(0), "| a    | b   |");
+
+        // Test format_on_save
+        app.active_mut()
+            .doc
+            .buffer
+            .replace_range(Position::new(0, 0), Position::new(4, 0), "#見出し  \n", true);
+        app.config.markdown.format_on_save = false;
+        assert!(app.save_tab(0, None));
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), "#見出し  \n");
+
+        app.config.markdown.format_on_save = true;
+        assert!(app.save_tab(0, None));
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), "# 見出し\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,10 +6,12 @@ use thiserror::Error;
 pub mod app;
 pub mod buffer;
 pub mod clipboard;
+pub mod config;
 pub mod editor;
 pub mod file_tree;
 pub mod highlight;
 pub mod input;
+pub mod markdown;
 pub mod palette;
 pub mod ui;
 

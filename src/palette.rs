@@ -31,6 +31,8 @@ pub enum CommandId {
     NextTab,
     PrevTab,
     RefreshFileTree,
+    FormatMarkdown,
+    OpenMarkdownSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +118,12 @@ impl Palette {
             ("View: Next Tab", "Ctrl+PageDown", CommandId::NextTab),
             ("View: Previous Tab", "Ctrl+PageUp", CommandId::PrevTab),
             ("Files: Refresh File Tree", "", CommandId::RefreshFileTree),
+            ("Markdown: Format Document / Table", "Alt+Shift+F", CommandId::FormatMarkdown),
+            (
+                "Settings: Markdown Format Settings...",
+                "Ctrl+, / Alt+,",
+                CommandId::OpenMarkdownSettings,
+            ),
         ];
 
         self.all_items = cmds

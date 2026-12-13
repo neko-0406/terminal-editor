@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DialogButton, Focus};
 use crate::buffer::{Position, grapheme_display_width};
+use crate::config::MarkdownFormatConfig;
 use crate::editor::{
     SearchField, SearchState, find_matching_bracket, position_to_wrapped_xy,
     render_grapheme_display, slice_chars, wrap_line,
@@ -37,6 +38,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.layout.tab_rects.clear();
     app.layout.dialog_buttons.clear();
     app.layout.palette_item_rects.clear();
+    app.layout.settings_popup = None;
+    app.layout.settings_item_rects.clear();
     app.layout.file_tree_area = None;
     app.layout.file_tree_inner = Rect::default();
 
@@ -91,6 +94,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     match app.focus {
         Focus::ConfirmDialog => render_confirm_dialog(frame, app, area),
         Focus::SaveAsPrompt => render_save_as_prompt(frame, app, area),
+        Focus::MarkdownSettings => render_markdown_settings_modal(frame, app, area),
         Focus::Palette => render_palette_modal(frame, app, area),
         Focus::Editor | Focus::FileTree | Focus::SearchBar => {}
     }
@@ -856,6 +860,75 @@ pub fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+fn render_markdown_settings_modal(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let popup = centered_rect(
+        76,
+        (MarkdownFormatConfig::CHECKLIST_COUNT + 5) as u16,
+        area,
+    );
+    app.layout.settings_popup = Some(popup);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" Markdown Format Settings ")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(BG_POPUP).fg(Color::White));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 3 || inner.width < 12 {
+        return;
+    }
+
+    let items = app.config.markdown.checklist_items();
+    let max_items = (inner.height as usize).saturating_sub(2);
+    for (idx, (label, enabled)) in items.iter().enumerate().take(max_items) {
+        let y = inner.y + idx as u16;
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        let is_selected = idx == app.settings_selected;
+        let row_bg = if is_selected {
+            Color::Rgb(54, 72, 108)
+        } else {
+            BG_POPUP
+        };
+
+        let (mark, mark_fg) = if *enabled {
+            ("[x]", Color::Rgb(152, 195, 121))
+        } else {
+            ("[ ]", Color::DarkGray)
+        };
+
+        let line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(row_bg)),
+            Span::styled(
+                mark,
+                Style::default()
+                    .bg(row_bg)
+                    .fg(mark_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {label}"),
+                Style::default().bg(row_bg).fg(if is_selected {
+                    Color::White
+                } else {
+                    Color::Rgb(215, 220, 230)
+                }),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(row_bg)),
+            row_rect,
+        );
+        app.layout.settings_item_rects.push((row_rect, idx));
+    }
+
+    let footer_y = inner.y + inner.height - 1;
+    let footer = Paragraph::new(" ↑/↓: Move   Space/Click: Toggle   Alt+Shift+F: Format   Esc: Close ")
+        .style(Style::default().bg(BG_POPUP).fg(Color::DarkGray));
+    frame.render_widget(footer, Rect::new(inner.x, footer_y, inner.width, 1));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,5 +1074,26 @@ mod tests {
         assert!(screen.contains("FILES"));
         assert!(screen.contains("Command Palette"));
         assert!(screen.contains("File: Save"));
+    }
+
+    #[test]
+    fn renders_markdown_settings_checklist_modal() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.execute_action(Action::OpenMarkdownSettings);
+
+        let backend = TestBackend::new(90, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Markdown Format Settings"));
+        assert!(screen.contains("[x]"));
+        assert!(screen.contains("[ ]"));
+        assert!(screen.contains("テーブルの列幅"));
+        assert_eq!(app.layout.settings_item_rects.len(), 6);
     }
 }
