@@ -47,6 +47,7 @@ pub enum Action {
     FormatMarkdown,
     OpenMarkdownSettings,
     TriggerCompletion,
+    OpenTerminal,
     Escape,
 }
 
@@ -86,6 +87,7 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
                     ('q', false) => return Some(Action::Quit),
                     (',', false) => return Some(Action::OpenMarkdownSettings),
                     (' ', false) => return Some(Action::TriggerCompletion),
+                    ('t', false) | ('`', false) => return Some(Action::OpenTerminal),
                     _ => {}
                 }
             }
@@ -110,6 +112,7 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
                 'w' => return Some(Action::ToggleWhitespace),
                 ',' => return Some(Action::OpenMarkdownSettings),
                 '/' => return Some(Action::TriggerCompletion),
+                't' => return Some(Action::OpenTerminal),
                 _ => {}
             }
         }
@@ -247,6 +250,18 @@ mod tests {
         assert_eq!(
             map_key_event(key(KeyCode::Char('/'), KeyModifiers::ALT)),
             Some(Action::TriggerCompletion)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            Some(Action::OpenTerminal)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('`'), KeyModifiers::CONTROL)),
+            Some(Action::OpenTerminal)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('t'), KeyModifiers::ALT)),
+            Some(Action::OpenTerminal)
         );
     }
 }

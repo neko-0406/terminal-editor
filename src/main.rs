@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use ratatui::backend::CrosstermBackend;
 use terminal_editor::app::App;
 use terminal_editor::ui;
 
+static PANIC_HOOK_INSTALLED: Once = Once::new();
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
 static BRACKETED_PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -40,42 +42,60 @@ fn restore_terminal() {
     let _ = stdout.flush();
 }
 
+/// Enters raw mode, alternate screen, mouse capture, bracketed paste, and Kitty protocol.
+fn enter_terminal_modes() -> Result<()> {
+    enable_raw_mode()?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+
+    let mut stdout = io::stdout();
+    if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        restore_terminal();
+        return Err(err.into());
+    }
+
+    if execute!(stdout, EnableBracketedPaste).is_ok() {
+        BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
+    }
+
+    if supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KITTY_ENABLED.store(true, Ordering::SeqCst);
+    }
+
+    Ok(())
+}
+
 /// RAII guard that enters raw mode / alternate screen / mouse / Kitty protocol
 /// and guarantees restoration on drop or panic.
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore_terminal();
-            prev_hook(info);
-        }));
+        PANIC_HOOK_INSTALLED.call_once(|| {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_terminal();
+                prev_hook(info);
+            }));
+        });
 
-        enable_raw_mode()?;
-        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-
-        let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
-            restore_terminal();
-            return Err(err.into());
-        }
-
-        if execute!(stdout, EnableBracketedPaste).is_ok() {
-            BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
-        }
-
-        if supports_keyboard_enhancement().unwrap_or(false)
-            && execute!(
-                stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
-        {
-            KITTY_ENABLED.store(true, Ordering::SeqCst);
-        }
-
+        enter_terminal_modes()?;
         Ok(Self)
+    }
+
+    /// Temporarily leaves alternate screen / raw mode so a child interactive shell can own the TTY.
+    fn suspend(&self) {
+        restore_terminal();
+    }
+
+    /// Re-enters raw mode / alternate screen / mouse / paste / Kitty protocol after a child exits.
+    fn resume(&self) -> Result<()> {
+        enter_terminal_modes()
     }
 }
 
@@ -127,7 +147,7 @@ fn main() -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let targets = parse_cli_args(std::env::args_os().skip(1).map(PathBuf::from), cwd);
 
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
@@ -140,12 +160,28 @@ fn main() -> Result<()> {
             let ev = event::read()?;
             app.handle_event(ev);
             while event::poll(Duration::ZERO)? {
+                if app.should_quit || app.open_terminal_requested {
+                    break;
+                }
                 let next_ev = event::read()?;
                 app.handle_event(next_ev);
-                if app.should_quit {
+                if app.should_quit || app.open_terminal_requested {
                     break;
                 }
             }
+        }
+
+        if !app.should_quit
+            && let Some(shell_cwd) = app.take_open_terminal_request()
+        {
+            guard.suspend();
+            let result = terminal_editor::shell::run_interactive_shell(&shell_cwd);
+            guard.resume()?;
+            while event::poll(Duration::ZERO)? {
+                let _ = event::read()?;
+            }
+            terminal.clear()?;
+            app.on_terminal_returned(result);
         }
     }
 

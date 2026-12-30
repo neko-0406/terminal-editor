@@ -34,6 +34,7 @@ pub enum CommandId {
     FormatMarkdown,
     OpenMarkdownSettings,
     TriggerCompletion,
+    OpenTerminal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +130,11 @@ impl Palette {
                 "Edit: Trigger Completion",
                 "Ctrl+Space / Alt+/",
                 CommandId::TriggerCompletion,
+            ),
+            (
+                "Terminal: Open Shell",
+                "Ctrl+T / Ctrl+` / Alt+T",
+                CommandId::OpenTerminal,
             ),
         ];
 
@@ -264,6 +270,13 @@ mod tests {
         assert_eq!(
             pal.selected_payload(),
             Some(PalettePayload::Command(CommandId::ToggleLineEnding))
+        );
+
+        pal.query = "term".to_string();
+        pal.update_filter();
+        assert_eq!(
+            pal.selected_payload(),
+            Some(PalettePayload::Command(CommandId::OpenTerminal))
         );
     }
 

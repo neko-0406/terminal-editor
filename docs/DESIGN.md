@@ -61,6 +61,7 @@ src/
 ├── file_tree.rs     # サイドバーのディレクトリツリー（展開/折りたたみ、選択）
 ├── markdown.rs      # Markdown 整形エンジン（全角幅対応テーブル「|」揃え・見出し/リスト/末尾空白正規化）
 ├── palette.rs       # ファジー検索付きコマンドパレット & クイックファイルオープン
+├── shell.rs         # インタラクティブシェル起動・終了メッセージ生成（Linux / Windows 両対応）
 └── ui.rs            # ratatui 描画（タブバー、ツリー、エディタ、ガター、ステータスバー、ポップアップ）
 ```
 
@@ -169,6 +170,7 @@ src/
 | インデント / 逆インデント | `Tab` / `Shift+Tab` | 同左 |
 | Markdown 整形 | `Alt+Shift+F` | `Alt+Shift+F` |
 | Markdown 整形設定 | `Alt+,` | `Ctrl+,` / `Alt+,` |
+| ターミナルを開く（シェル起動） | `Ctrl+T` / `Alt+T` | `Ctrl+T` / `` Ctrl+` `` / `Alt+T` |
 
 ---
 

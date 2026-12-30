@@ -414,8 +414,22 @@ fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             plus,
             Style::default().bg(BG_TAB_BAR).fg(Color::LightGreen),
         ));
+        x_cursor = x_cursor.saturating_add(plus_w);
     } else {
         app.layout.new_tab_rect = Rect::default();
+        app.layout.terminal_btn_rect = Rect::default();
+    }
+
+    let term_lbl = " [Term] ";
+    let term_w = term_lbl.width() as u16;
+    if app.layout.new_tab_rect.width > 0 && x_cursor + term_w <= max_x {
+        app.layout.terminal_btn_rect = Rect::new(x_cursor, area.y, term_w, 1);
+        spans.push(Span::styled(
+            term_lbl,
+            Style::default().bg(BG_TAB_BAR).fg(Color::LightCyan),
+        ));
+    } else {
+        app.layout.terminal_btn_rect = Rect::default();
     }
 
     let line = Line::from(spans);
@@ -1294,5 +1308,21 @@ mod tests {
         let popup = app.layout.completion_popup.unwrap();
         let (_, cy) = app.layout.cursor_screen_pos.unwrap();
         assert!(popup.y + popup.height <= cy);
+    }
+
+    #[test]
+    fn renders_terminal_button_in_tab_bar() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        let backend = TestBackend::new(80, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("[Term]"));
+        assert!(app.layout.terminal_btn_rect.width > 0);
     }
 }

@@ -14,6 +14,7 @@ pub mod highlight;
 pub mod input;
 pub mod markdown;
 pub mod palette;
+pub mod shell;
 pub mod ui;
 
 /// Application-wide error variants.

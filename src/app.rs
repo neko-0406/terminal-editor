@@ -17,6 +17,7 @@ use crate::highlight::{Highlighter, LanguageId};
 use crate::input::{Action, map_key_event};
 use crate::markdown::{format_markdown_buffer, format_table_at_line};
 use crate::palette::{CommandId, Palette, PalettePayload};
+use crate::shell::format_exit_status_message;
 
 const DOUBLE_CLICK_MS: u128 = 400;
 const STATUS_MSG_TTL: Duration = Duration::from_secs(4);
@@ -124,6 +125,7 @@ pub struct UiLayout {
     pub tab_bar: Rect,
     pub tab_rects: Vec<(Rect, Rect)>,
     pub new_tab_rect: Rect,
+    pub terminal_btn_rect: Rect,
     pub file_tree_area: Option<Rect>,
     pub file_tree_inner: Rect,
     pub editor_area: Rect,
@@ -157,6 +159,7 @@ pub struct App {
     persist_config: bool,
     pub status_message: Option<(String, Instant)>,
     pub should_quit: bool,
+    pub open_terminal_requested: bool,
     pub dragging_selection: bool,
     pub layout: UiLayout,
     last_click: Option<(Instant, u16, u16)>,
@@ -195,6 +198,7 @@ impl App {
             persist_config: false,
             status_message: None,
             should_quit: false,
+            open_terminal_requested: false,
             dragging_selection: false,
             layout: UiLayout::default(),
             last_click: None,
@@ -345,6 +349,31 @@ impl App {
             self.focus = Focus::ConfirmDialog;
         } else {
             self.should_quit = true;
+        }
+    }
+
+    /// Requests suspending the TUI to launch an interactive shell in `workspace_root`.
+    pub fn request_open_terminal(&mut self) {
+        self.completion.close();
+        self.open_terminal_requested = true;
+    }
+
+    /// Consumes a pending open-terminal request, returning the shell working directory.
+    pub fn take_open_terminal_request(&mut self) -> Option<PathBuf> {
+        if self.open_terminal_requested {
+            self.open_terminal_requested = false;
+            Some(self.workspace_root.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Updates file tree and status message after returning from the interactive shell.
+    pub fn on_terminal_returned(&mut self, result: std::io::Result<std::process::ExitStatus>) {
+        self.file_tree.refresh();
+        match result {
+            Ok(status) => self.set_status(format_exit_status_message(&status)),
+            Err(err) => self.set_status(format!("Failed to open terminal: {err}")),
         }
     }
 
@@ -500,6 +529,7 @@ impl App {
                 Action::ToggleFileTree
                     | Action::OpenQuickOpen
                     | Action::OpenCommandPalette
+                    | Action::OpenTerminal
                     | Action::Quit
             )
         {
@@ -615,6 +645,7 @@ impl App {
             CommandId::FormatMarkdown => self.execute_action(Action::FormatMarkdown),
             CommandId::OpenMarkdownSettings => self.execute_action(Action::OpenMarkdownSettings),
             CommandId::TriggerCompletion => self.execute_action(Action::TriggerCompletion),
+            CommandId::OpenTerminal => self.execute_action(Action::OpenTerminal),
         }
     }
 
@@ -1200,6 +1231,7 @@ impl App {
             Action::FormatMarkdown => self.format_markdown(),
             Action::OpenMarkdownSettings => self.open_markdown_settings(),
             Action::TriggerCompletion => self.trigger_completion(true),
+            Action::OpenTerminal => self.request_open_terminal(),
         }
     }
 
@@ -1347,6 +1379,10 @@ impl App {
                 if rect_contains(self.layout.tab_bar, x, y) {
                     if rect_contains(self.layout.new_tab_rect, x, y) {
                         self.new_tab();
+                        return;
+                    }
+                    if rect_contains(self.layout.terminal_btn_rect, x, y) {
+                        self.request_open_terminal();
                         return;
                     }
                     for (idx, (tab_rect, close_rect)) in
@@ -1854,5 +1890,61 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(!app.completion.active);
+    }
+
+    #[test]
+    fn open_terminal_requests_from_shortcuts_palette_tree_and_tab_bar() {
+        let root = PathBuf::from("/tmp/ws_term");
+        let mut app = App::with_clipboard(
+            root.clone(),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+
+        // Ctrl+T closes active completion and sets request once
+        app.active_mut().doc.buffer.insert_str("sample_ident\n");
+        app.active_mut().doc.buffer.set_cursor(Position::new(1, 0));
+        app.execute_action(Action::TriggerCompletion);
+        assert!(app.completion.active);
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(!app.completion.active);
+        assert_eq!(app.take_open_terminal_request(), Some(root.clone()));
+        assert_eq!(app.take_open_terminal_request(), None);
+
+        // Ctrl+` and Alt+T
+        app.handle_key(KeyEvent::new(KeyCode::Char('`'), KeyModifiers::CONTROL));
+        assert_eq!(app.take_open_terminal_request(), Some(root.clone()));
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+        assert_eq!(app.take_open_terminal_request(), Some(root.clone()));
+
+        // Command palette
+        app.execute_command(CommandId::OpenTerminal);
+        assert_eq!(app.take_open_terminal_request(), Some(root.clone()));
+
+        // FileTree passthrough
+        app.focus = Focus::FileTree;
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.take_open_terminal_request(), Some(root.clone()));
+
+        // Tab bar [Term] button click
+        app.focus = Focus::Editor;
+        app.layout.tab_bar = Rect::new(0, 0, 80, 1);
+        app.layout.new_tab_rect = Rect::new(12, 0, 5, 1);
+        app.layout.terminal_btn_rect = Rect::new(17, 0, 8, 1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 19,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.take_open_terminal_request(), Some(root));
+
+        // on_terminal_returned handles Err cleanly
+        app.on_terminal_returned(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing shell",
+        )));
+        let msg = app.current_status_message().unwrap_or("");
+        assert!(msg.contains("Failed to open terminal"));
     }
 }
