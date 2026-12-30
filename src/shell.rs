@@ -2,6 +2,53 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CTRLC_HANDLER_INSTALLED: Once = Once::new();
+static IGNORE_CTRLC: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+fn handle_ctrlc_signal(ignore: &AtomicBool, interrupted: &AtomicBool) {
+    if !ignore.load(Ordering::SeqCst) {
+        interrupted.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Installs the cross-platform `Ctrl+C` handler (`SIGINT` on Unix, `CTRL_C_EVENT` /
+/// `CTRL_BREAK_EVENT` on Windows) once per process.
+pub fn install_ctrlc_handler() {
+    CTRLC_HANDLER_INSTALLED.call_once(|| {
+        let _ = ctrlc::set_handler(|| handle_ctrlc_signal(&IGNORE_CTRLC, &EXTERNAL_INTERRUPT));
+    });
+}
+
+/// Returns `true` if an external interrupt was received while no child shell was active,
+/// clearing the pending flag.
+pub fn take_external_interrupt() -> bool {
+    EXTERNAL_INTERRUPT.swap(false, Ordering::SeqCst)
+}
+
+/// RAII guard that suppresses parent `Ctrl+C` handling while a child interactive shell
+/// owns the terminal, restoring normal handling on drop.
+pub struct CtrlCIgnoreGuard {
+    _private: (),
+}
+
+impl CtrlCIgnoreGuard {
+    pub fn enter() -> Self {
+        install_ctrlc_handler();
+        IGNORE_CTRLC.store(true, Ordering::SeqCst);
+        EXTERNAL_INTERRUPT.store(false, Ordering::SeqCst);
+        Self { _private: () }
+    }
+}
+
+impl Drop for CtrlCIgnoreGuard {
+    fn drop(&mut self) {
+        IGNORE_CTRLC.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Command specification used to launch an interactive shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,5 +211,29 @@ mod tests {
             resolve_shell_from_env(true, &empty).program,
             OsString::from("cmd.exe")
         );
+    }
+
+    #[test]
+    fn ctrlc_signal_is_ignored_while_shell_active_and_recorded_otherwise() {
+        let ignore = AtomicBool::new(true);
+        let interrupted = AtomicBool::new(false);
+
+        handle_ctrlc_signal(&ignore, &interrupted);
+        assert!(!interrupted.load(Ordering::SeqCst));
+
+        ignore.store(false, Ordering::SeqCst);
+        handle_ctrlc_signal(&ignore, &interrupted);
+        assert!(interrupted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ctrlc_ignore_guard_sets_and_restores_flag() {
+        assert!(!IGNORE_CTRLC.load(Ordering::SeqCst));
+        {
+            let _guard = CtrlCIgnoreGuard::enter();
+            assert!(IGNORE_CTRLC.load(Ordering::SeqCst));
+            assert!(!EXTERNAL_INTERRUPT.load(Ordering::SeqCst));
+        }
+        assert!(!IGNORE_CTRLC.load(Ordering::SeqCst));
     }
 }

@@ -147,6 +147,7 @@ fn main() -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let targets = parse_cli_args(std::env::args_os().skip(1).map(PathBuf::from), cwd);
 
+    terminal_editor::shell::install_ctrlc_handler();
     let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -154,6 +155,13 @@ fn main() -> Result<()> {
     let mut app = App::new(targets.workspace_root, targets.files);
 
     while !app.should_quit {
+        if terminal_editor::shell::take_external_interrupt() {
+            app.request_quit();
+            if app.should_quit {
+                break;
+            }
+        }
+
         terminal.draw(|frame| ui::render(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(50))? {
@@ -174,12 +182,16 @@ fn main() -> Result<()> {
         if !app.should_quit
             && let Some(shell_cwd) = app.take_open_terminal_request()
         {
-            guard.suspend();
-            let result = terminal_editor::shell::run_interactive_shell(&shell_cwd);
-            guard.resume()?;
-            while event::poll(Duration::ZERO)? {
-                let _ = event::read()?;
-            }
+            let result = {
+                let _ctrlc_guard = terminal_editor::shell::CtrlCIgnoreGuard::enter();
+                guard.suspend();
+                let res = terminal_editor::shell::run_interactive_shell(&shell_cwd);
+                guard.resume()?;
+                while event::poll(Duration::ZERO)? {
+                    let _ = event::read()?;
+                }
+                res
+            };
             terminal.clear()?;
             app.on_terminal_returned(result);
         }

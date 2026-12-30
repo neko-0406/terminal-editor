@@ -37,6 +37,8 @@ const FG_WHITESPACE: Color = Color::Rgb(85, 92, 110);
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     app.layout.tab_rects.clear();
+    app.layout.new_tab_rect = Rect::default();
+    app.layout.terminal_btn_rect = Rect::default();
     app.layout.dialog_buttons.clear();
     app.layout.palette_item_rects.clear();
     app.layout.settings_popup = None;
@@ -417,12 +419,11 @@ fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         x_cursor = x_cursor.saturating_add(plus_w);
     } else {
         app.layout.new_tab_rect = Rect::default();
-        app.layout.terminal_btn_rect = Rect::default();
     }
 
     let term_lbl = " [Term] ";
     let term_w = term_lbl.width() as u16;
-    if app.layout.new_tab_rect.width > 0 && x_cursor + term_w <= max_x {
+    if app.layout.new_tab_rect.width > 0 && x_cursor.saturating_add(term_w) <= max_x {
         app.layout.terminal_btn_rect = Rect::new(x_cursor, area.y, term_w, 1);
         spans.push(Span::styled(
             term_lbl,
