@@ -6,6 +6,7 @@ use thiserror::Error;
 pub mod app;
 pub mod buffer;
 pub mod clipboard;
+pub mod completion;
 pub mod config;
 pub mod editor;
 pub mod file_tree;

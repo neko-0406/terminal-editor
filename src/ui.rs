@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, DialogButton, Focus};
 use crate::buffer::{Position, grapheme_display_width};
+use crate::completion::{COMPLETION_MAX_VISIBLE_ROWS, CompletionKind};
 use crate::config::MarkdownFormatConfig;
 use crate::editor::{
     SearchField, SearchState, find_matching_bracket, position_to_wrapped_xy,
@@ -40,6 +41,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.layout.palette_item_rects.clear();
     app.layout.settings_popup = None;
     app.layout.settings_item_rects.clear();
+    app.layout.cursor_screen_pos = None;
+    app.layout.completion_popup = None;
+    app.layout.completion_item_rects.clear();
     app.layout.file_tree_area = None;
     app.layout.file_tree_inner = Rect::default();
 
@@ -96,6 +100,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Focus::SaveAsPrompt => render_save_as_prompt(frame, app, area),
         Focus::MarkdownSettings => render_markdown_settings_modal(frame, app, area),
         Focus::Palette => render_palette_modal(frame, app, area),
+        Focus::Editor if app.completion.active => render_completion_popup(frame, app, area),
         Focus::Editor | Focus::FileTree | Focus::SearchBar => {}
     }
 }
@@ -517,6 +522,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             let cx = app.layout.text_area.x + rx as u16;
             let cy = app.layout.text_area.y + ry as u16;
             frame.set_cursor_position((cx, cy));
+            app.layout.cursor_screen_pos = Some((cx, cy));
         }
         return;
     }
@@ -577,6 +583,7 @@ fn render_editor_area(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             let cx = app.layout.text_area.x + (cur_vcol - tab.view.scroll_x) as u16;
             let cy = app.layout.text_area.y + (cursor.line - tab.view.scroll_y) as u16;
             frame.set_cursor_position((cx, cy));
+            app.layout.cursor_screen_pos = Some((cx, cy));
         }
     }
 }
@@ -929,6 +936,137 @@ fn render_markdown_settings_modal(frame: &mut Frame<'_>, app: &mut App, area: Re
     frame.render_widget(footer, Rect::new(inner.x, footer_y, inner.width, 1));
 }
 
+fn render_completion_popup(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let Some((cx, cy)) = app.layout.cursor_screen_pos else {
+        return;
+    };
+    if app.completion.items.is_empty() || area.width < 10 || area.height < 5 {
+        return;
+    }
+
+    let visible_rows = app.completion.items.len().min(COMPLETION_MAX_VISIBLE_ROWS);
+    app.completion.ensure_visible(visible_rows);
+
+    let max_item_w = app
+        .completion
+        .items
+        .iter()
+        .skip(app.completion.scroll_y)
+        .take(visible_rows)
+        .map(|item| {
+            // " [kw] " (6) + label + "  " (2) + detail + " " (1) + borders (2)
+            6 + item.label.width() + 2 + item.detail.width() + 1 + 2
+        })
+        .max()
+        .unwrap_or(24) as u16;
+    let max_allowed_w = area.width.saturating_sub(2);
+    if max_allowed_w < 8 {
+        return;
+    }
+    let popup_w = max_item_w.clamp(24, 48).min(max_allowed_w);
+
+    let mut popup_h = (visible_rows as u16) + 2;
+    let status_y = area.y + area.height.saturating_sub(1);
+    let space_below = status_y.saturating_sub(cy.saturating_add(1));
+    let space_above = cy.saturating_sub(area.y);
+
+    let y = if space_below >= popup_h {
+        cy + 1
+    } else if space_above >= popup_h {
+        cy - popup_h
+    } else if space_below >= space_above {
+        popup_h = space_below;
+        if popup_h < 3 {
+            return;
+        }
+        cy + 1
+    } else {
+        popup_h = space_above;
+        if popup_h < 3 {
+            return;
+        }
+        cy - popup_h
+    };
+
+    let prefix_w = app.completion.prefix.width() as u16;
+    let max_x = area.x + area.width.saturating_sub(popup_w);
+    let x = cx.saturating_sub(prefix_w).max(area.x).min(max_x);
+
+    let popup = Rect::new(x, y, popup_w, popup_h);
+    app.layout.completion_popup = Some(popup);
+    frame.render_widget(Clear, popup);
+
+    let title = format!(
+        " Completion ({}/{}) ",
+        app.completion.selected + 1,
+        app.completion.items.len()
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::LightBlue))
+        .style(Style::default().bg(BG_POPUP).fg(Color::White));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let inner_rows = inner.height as usize;
+    if inner_rows == 0 || inner.width < 6 {
+        return;
+    }
+    app.completion.ensure_visible(inner_rows);
+
+    for row in 0..inner_rows {
+        let item_idx = app.completion.scroll_y + row;
+        let Some(item) = app.completion.items.get(item_idx) else {
+            break;
+        };
+        let row_rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+        let is_sel = item_idx == app.completion.selected;
+        let row_bg = if is_sel { BG_SELECTION } else { BG_POPUP };
+        let row_style = if is_sel {
+            Style::default()
+                .bg(row_bg)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(row_bg).fg(Color::Rgb(215, 220, 230))
+        };
+
+        let badge_fg = match item.kind {
+            CompletionKind::Keyword => Color::LightMagenta,
+            CompletionKind::Identifier => Color::LightCyan,
+            CompletionKind::Snippet => Color::LightGreen,
+        };
+        let badge_text = format!(" [{}] ", item.kind.badge());
+        let badge_w = badge_text.width();
+        let detail_text = if inner.width as usize > badge_w + 10 {
+            format!(" {} ", item.detail)
+        } else {
+            String::new()
+        };
+        let detail_w = detail_text.width();
+        let avail_label_w = (inner.width as usize).saturating_sub(badge_w + detail_w);
+        let label = clip_to_width(&item.label, avail_label_w);
+        let pad = avail_label_w.saturating_sub(label.width());
+
+        let detail_fg = if is_sel {
+            Color::LightYellow
+        } else {
+            Color::DarkGray
+        };
+        let line = Line::from(vec![
+            Span::styled(badge_text, Style::default().bg(row_bg).fg(badge_fg)),
+            Span::styled(format!("{label}{}", " ".repeat(pad)), row_style),
+            Span::styled(detail_text, Style::default().bg(row_bg).fg(detail_fg)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(row_bg)),
+            row_rect,
+        );
+        app.layout.completion_item_rects.push((row_rect, item_idx));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,5 +1233,66 @@ mod tests {
         assert!(screen.contains("[ ]"));
         assert!(screen.contains("テーブルの列幅"));
         assert_eq!(app.layout.settings_item_rects.len(), 6);
+    }
+
+    #[test]
+    fn renders_completion_popup_near_cursor_with_japanese_and_ascii() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut()
+            .doc
+            .buffer
+            .insert_str("hello_world\nこんにちは世界\n");
+        app.active_mut().doc.buffer.set_cursor(Position::new(2, 0));
+        app.execute_action(Action::TriggerCompletion);
+        assert!(app.completion.active);
+
+        let backend = TestBackend::new(80, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Completion (1/"));
+        assert!(screen.contains("hello_world"));
+        assert!(screen.contains("こんにちは世界"));
+        assert!(app.layout.completion_popup.is_some());
+        assert!(!app.layout.completion_item_rects.is_empty());
+        let popup = app.layout.completion_popup.unwrap();
+        let (_, cy) = app.layout.cursor_screen_pos.unwrap();
+        assert_eq!(popup.y, cy + 1);
+    }
+
+    #[test]
+    fn completion_popup_flips_above_cursor_near_bottom() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        let mut content = String::from("alpha_one\nalpha_two\n");
+        for i in 0..10 {
+            content.push_str(&format!("line_{i}\n"));
+        }
+        app.active_mut().doc.buffer.insert_str(&content);
+        let last_line = app.active().doc.buffer.len_lines() - 1;
+        app.active_mut()
+            .doc
+            .buffer
+            .set_cursor(Position::new(last_line, 0));
+        // Scroll so the last line is at the bottom row of the 12-row editor viewport.
+        app.active_mut().view.scroll_y = last_line.saturating_sub(11);
+        app.execute_action(Action::TriggerCompletion);
+        assert!(app.completion.active);
+
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let popup = app.layout.completion_popup.unwrap();
+        let (_, cy) = app.layout.cursor_screen_pos.unwrap();
+        assert!(popup.y + popup.height <= cy);
     }
 }

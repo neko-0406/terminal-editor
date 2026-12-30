@@ -46,6 +46,7 @@ pub enum Action {
     ToggleWhitespace,
     FormatMarkdown,
     OpenMarkdownSettings,
+    TriggerCompletion,
     Escape,
 }
 
@@ -84,9 +85,11 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
                     ('w', false) => return Some(Action::CloseTab),
                     ('q', false) => return Some(Action::Quit),
                     (',', false) => return Some(Action::OpenMarkdownSettings),
+                    (' ', false) => return Some(Action::TriggerCompletion),
                     _ => {}
                 }
             }
+            KeyCode::Null => return Some(Action::TriggerCompletion),
             KeyCode::Left => return Some(Action::MoveWordLeft { extend: shift }),
             KeyCode::Right => return Some(Action::MoveWordRight { extend: shift }),
             KeyCode::Home => return Some(Action::MoveDocStart { extend: shift }),
@@ -106,6 +109,7 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
                 'z' => return Some(Action::ToggleSoftWrap),
                 'w' => return Some(Action::ToggleWhitespace),
                 ',' => return Some(Action::OpenMarkdownSettings),
+                '/' => return Some(Action::TriggerCompletion),
                 _ => {}
             }
         }
@@ -231,6 +235,18 @@ mod tests {
         assert_eq!(
             map_key_event(key(KeyCode::Char(','), KeyModifiers::ALT)),
             Some(Action::OpenMarkdownSettings)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char(' '), KeyModifiers::CONTROL)),
+            Some(Action::TriggerCompletion)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Null, KeyModifiers::CONTROL)),
+            Some(Action::TriggerCompletion)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('/'), KeyModifiers::ALT)),
+            Some(Action::TriggerCompletion)
         );
     }
 }

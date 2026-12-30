@@ -56,6 +56,7 @@ src/
 ├── input.rs         # KeyEvent / MouseEvent -> Action マッピング、Kitty 拡張対応
 ├── highlight.rs     # tree-sitter インクリメンタルハイライタ、テーマ/スタイル変換
 ├── clipboard.rs     # arboard + OSC 52 統合クリップボード
+├── completion.rs    # 入力候補の収集・ファジーランキング・補完状態管理（将来の LSP 補完対応）
 ├── config.rs        # 設定管理・settings.toml 永続化・チェックリスト定義
 ├── file_tree.rs     # サイドバーのディレクトリツリー（展開/折りたたみ、選択）
 ├── markdown.rs      # Markdown 整形エンジン（全角幅対応テーブル「|」揃え・見出し/リスト/末尾空白正規化）

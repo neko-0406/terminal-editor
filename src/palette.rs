@@ -33,6 +33,7 @@ pub enum CommandId {
     RefreshFileTree,
     FormatMarkdown,
     OpenMarkdownSettings,
+    TriggerCompletion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,11 @@ impl Palette {
                 "Settings: Markdown Format Settings...",
                 "Ctrl+, / Alt+,",
                 CommandId::OpenMarkdownSettings,
+            ),
+            (
+                "Edit: Trigger Completion",
+                "Ctrl+Space / Alt+/",
+                CommandId::TriggerCompletion,
             ),
         ];
 

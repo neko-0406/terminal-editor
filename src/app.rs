@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 
 use crate::buffer::{BufferEdit, Position, Selection, TextBuffer};
 use crate::clipboard::ClipboardManager;
+use crate::completion::{COMPLETION_MAX_VISIBLE_ROWS, CompletionState, is_ident_char};
 use crate::config::{AppConfig, MarkdownFormatConfig};
 use crate::editor::{EditorView, SearchField, SearchState, wrapped_xy_to_position};
 use crate::file_tree::FileTree;
@@ -133,6 +134,9 @@ pub struct UiLayout {
     pub palette_item_rects: Vec<(Rect, usize)>,
     pub settings_popup: Option<Rect>,
     pub settings_item_rects: Vec<(Rect, usize)>,
+    pub cursor_screen_pos: Option<(u16, u16)>,
+    pub completion_popup: Option<Rect>,
+    pub completion_item_rects: Vec<(Rect, usize)>,
 }
 
 /// Top-level application state.
@@ -145,6 +149,7 @@ pub struct App {
     pub search: SearchState,
     pub file_tree: FileTree,
     pub palette: Palette,
+    pub completion: CompletionState,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub save_as: Option<SaveAsState>,
     pub config: AppConfig,
@@ -182,6 +187,7 @@ impl App {
             search: SearchState::default(),
             file_tree,
             palette: Palette::new(),
+            completion: CompletionState::new(),
             confirm_dialog: None,
             save_as: None,
             config: AppConfig::default(),
@@ -231,6 +237,7 @@ impl App {
 
     /// Opens `path` in a tab, focusing an existing tab if the same file is already open.
     pub fn open_file(&mut self, path: &Path) -> Result<()> {
+        self.completion.close();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(idx) = self.tabs.iter().position(|t| {
             t.doc
@@ -270,18 +277,21 @@ impl App {
     }
 
     pub fn new_tab(&mut self) {
+        self.completion.close();
         self.tabs.push(Tab::new(Document::new_empty()));
         self.active_tab = self.tabs.len() - 1;
         self.focus = Focus::Editor;
     }
 
     pub fn next_tab(&mut self) {
+        self.completion.close();
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
         }
     }
 
     pub fn prev_tab(&mut self) {
+        self.completion.close();
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
         }
@@ -289,6 +299,7 @@ impl App {
 
     /// Requests closing tab `idx`, prompting if there are unsaved changes.
     pub fn request_close_tab(&mut self, idx: usize) {
+        self.completion.close();
         if idx >= self.tabs.len() {
             return;
         }
@@ -322,6 +333,7 @@ impl App {
 
     /// Requests application exit, prompting on the first dirty tab if any exist.
     pub fn request_quit(&mut self) {
+        self.completion.close();
         if let Some(dirty_idx) = self.tabs.iter().position(|t| t.doc.buffer.is_dirty()) {
             self.active_tab = dirty_idx;
             self.confirm_dialog = Some(ConfirmDialogState {
@@ -383,6 +395,7 @@ impl App {
     pub fn handle_paste_event(&mut self, text: &str) {
         match self.focus {
             Focus::Editor => {
+                self.completion.close();
                 let edits = self.active_mut().doc.buffer.insert_str(text);
                 self.on_buffer_edits(&edits);
                 self.ensure_active_cursor_visible();
@@ -435,6 +448,44 @@ impl App {
             Focus::FileTree => self.handle_file_tree_key(key),
             Focus::SearchBar => self.handle_search_key(key),
             Focus::Editor => {
+                if self.completion.active {
+                    let no_mod = !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+                    );
+                    if key.code == KeyCode::Esc
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        self.completion.close();
+                        return;
+                    }
+                    if no_mod {
+                        match key.code {
+                            KeyCode::Down => {
+                                self.completion.move_down(COMPLETION_MAX_VISIBLE_ROWS);
+                                return;
+                            }
+                            KeyCode::Up => {
+                                self.completion.move_up(COMPLETION_MAX_VISIBLE_ROWS);
+                                return;
+                            }
+                            KeyCode::PageDown => {
+                                self.completion.page_down(COMPLETION_MAX_VISIBLE_ROWS);
+                                return;
+                            }
+                            KeyCode::PageUp => {
+                                self.completion.page_up(COMPLETION_MAX_VISIBLE_ROWS);
+                                return;
+                            }
+                            KeyCode::Tab | KeyCode::Enter => {
+                                self.accept_completion();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(action) = map_key_event(key) {
                     self.execute_action(action);
                 }
@@ -563,7 +614,53 @@ impl App {
             }
             CommandId::FormatMarkdown => self.execute_action(Action::FormatMarkdown),
             CommandId::OpenMarkdownSettings => self.execute_action(Action::OpenMarkdownSettings),
+            CommandId::TriggerCompletion => self.execute_action(Action::TriggerCompletion),
         }
+    }
+
+    /// Refreshes completion candidates for the active cursor position.
+    pub fn trigger_completion(&mut self, manual: bool) {
+        let active_idx = self.active_tab;
+        let active = &self.tabs[active_idx];
+        let others: Vec<&TextBuffer> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != active_idx)
+            .map(|(_, t)| &t.doc.buffer)
+            .collect();
+        self.completion.refresh(
+            &active.doc.buffer,
+            &others,
+            active.doc.highlighter.language(),
+            manual,
+        );
+    }
+
+    /// Accepts the currently selected completion candidate and replaces the prefix in a single
+    /// undo step. Returns `true` if a candidate was applied.
+    pub fn accept_completion(&mut self) -> bool {
+        if !self.completion.active {
+            return false;
+        }
+        let Some(item) = self.completion.selected_item() else {
+            self.completion.close();
+            return false;
+        };
+        let insert_text = item.insert_text.clone();
+        let start_pos = self.completion.start_pos;
+        self.completion.close();
+
+        let cursor = self.tabs[self.active_tab].doc.buffer.cursor();
+        if start_pos.line == cursor.line && start_pos.col <= cursor.col {
+            let edits = self.tabs[self.active_tab]
+                .doc
+                .buffer
+                .replace_range(start_pos, cursor, &insert_text, true);
+            self.on_buffer_edits(&edits);
+            self.ensure_active_cursor_visible();
+        }
+        true
     }
 
     fn maybe_format_markdown_on_save(&mut self, tab_idx: usize, path: &Path) {
@@ -867,6 +964,12 @@ impl App {
     }
 
     pub fn execute_action(&mut self, action: Action) {
+        if !matches!(
+            action,
+            Action::InsertChar(_) | Action::Backspace | Action::TriggerCompletion
+        ) {
+            self.completion.close();
+        }
         let vh = self.layout.text_area.height as usize;
 
         match action {
@@ -938,6 +1041,11 @@ impl App {
                 let edits = tab.view.insert_char_smart(&mut tab.doc.buffer, ch);
                 self.on_buffer_edits(&edits);
                 self.ensure_active_cursor_visible();
+                if is_ident_char(ch) {
+                    self.trigger_completion(false);
+                } else {
+                    self.completion.close();
+                }
             }
             Action::NewLine => {
                 let prev_line = self.active().doc.buffer.cursor().line;
@@ -967,6 +1075,9 @@ impl App {
                 let edits = tab.view.backspace_smart(&mut tab.doc.buffer);
                 self.on_buffer_edits(&edits);
                 self.ensure_active_cursor_visible();
+                if self.completion.active {
+                    self.trigger_completion(self.completion.manual);
+                }
             }
             Action::Delete => {
                 let tab = self.active_mut();
@@ -1088,6 +1199,7 @@ impl App {
             }
             Action::FormatMarkdown => self.format_markdown(),
             Action::OpenMarkdownSettings => self.open_markdown_settings(),
+            Action::TriggerCompletion => self.trigger_completion(true),
         }
     }
 
@@ -1170,6 +1282,47 @@ impl App {
 
         if !matches!(self.focus, Focus::Editor | Focus::SearchBar | Focus::FileTree) {
             return;
+        }
+
+        if self.focus == Focus::Editor && self.completion.active {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    for (rect, idx) in self.layout.completion_item_rects.clone() {
+                        if rect_contains(rect, x, y) {
+                            self.completion.selected = idx;
+                            self.accept_completion();
+                            return;
+                        }
+                    }
+                    if self
+                        .layout
+                        .completion_popup
+                        .is_some_and(|r| rect_contains(r, x, y))
+                    {
+                        return;
+                    }
+                    self.completion.close();
+                }
+                MouseEventKind::ScrollUp
+                    if self
+                        .layout
+                        .completion_popup
+                        .is_some_and(|r| rect_contains(r, x, y)) =>
+                {
+                    self.completion.move_up(COMPLETION_MAX_VISIBLE_ROWS);
+                    return;
+                }
+                MouseEventKind::ScrollDown
+                    if self
+                        .layout
+                        .completion_popup
+                        .is_some_and(|r| rect_contains(r, x, y)) =>
+                {
+                    self.completion.move_down(COMPLETION_MAX_VISIBLE_ROWS);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match mouse.kind {
@@ -1557,5 +1710,149 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&md_path).unwrap(), "# 見出し\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_auto_triggers_narrows_and_updates_on_backspace() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut()
+            .doc
+            .buffer
+            .insert_str("alpha_one beta_two alpha_three\n");
+        app.active_mut().doc.buffer.set_cursor(Position::new(1, 0));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.completion.active);
+        // "beta_two" also contains 'a', so fuzzy match returns 3 candidates.
+        assert_eq!(app.completion.items.len(), 3);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(app.completion.active);
+        assert_eq!(app.completion.prefix, "al");
+        assert_eq!(app.completion.items.len(), 2);
+
+        // Backspace back to "a" keeps popup open
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(app.completion.active);
+        assert_eq!(app.completion.prefix, "a");
+
+        // Backspace to empty closes auto-triggered popup
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(!app.completion.active);
+    }
+
+    #[test]
+    fn completion_navigate_accept_tab_enter_and_undo() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut()
+            .doc
+            .buffer
+            .insert_str("alpha_one alpha_two\n");
+        app.active_mut().doc.buffer.set_cursor(Position::new(1, 0));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(app.completion.active);
+        assert_eq!(app.completion.items[0].label, "alpha_one");
+
+        // Move down to alpha_two and accept with Tab
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.completion.selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.completion.active);
+        assert_eq!(app.active().doc.buffer.line_str(1), "alpha_two");
+
+        // Undo reverts the whole replacement in one step
+        app.execute_action(Action::Undo);
+        assert_eq!(app.active().doc.buffer.line_str(1), "al");
+
+        // Accept with Enter after typing another prefix
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.completion.active);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.completion.active);
+        assert_eq!(app.active().doc.buffer.line_str(1), "alpha_one");
+    }
+
+    #[test]
+    fn completion_dismisses_on_esc_and_cursor_move_and_manual_trigger_works() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut().doc.buffer.insert_str("sample_word\n");
+        app.active_mut().doc.buffer.set_cursor(Position::new(1, 0));
+
+        // Manual trigger with Ctrl+Space
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(app.completion.active);
+        assert!(app.completion.manual);
+
+        // Dismiss with Esc
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.completion.active);
+
+        // Manual trigger with Alt+/
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT));
+        assert!(app.completion.active);
+
+        // Dismiss on cursor movement
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!app.completion.active);
+    }
+
+    #[test]
+    fn completion_mouse_click_accepts_and_outside_click_dismisses() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.active_mut()
+            .doc
+            .buffer
+            .insert_str("first_item second_item\n");
+        app.active_mut().doc.buffer.set_cursor(Position::new(1, 0));
+        app.execute_action(Action::TriggerCompletion);
+        assert!(app.completion.active);
+
+        // Populate cached item rects via layout
+        app.layout.text_area = Rect::new(6, 1, 40, 10);
+        app.layout.completion_popup = Some(Rect::new(6, 3, 28, 4));
+        app.layout.completion_item_rects = vec![
+            (Rect::new(7, 4, 26, 1), 0),
+            (Rect::new(7, 5, 26, 1), 1),
+        ];
+
+        // Click second item
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.completion.active);
+        assert_eq!(app.active().doc.buffer.line_str(1), "second_item");
+
+        // Re-open on a fresh position (after a space) and click outside
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.execute_action(Action::TriggerCompletion);
+        assert!(app.completion.active);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 35,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.completion.active);
     }
 }
