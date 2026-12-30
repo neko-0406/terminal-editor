@@ -89,6 +89,20 @@ terminal-editor <dir> <file1> [...]    # ワークスペースルートと開く
 
 ## 主なキーバインド
 
+### カーソル移動・選択
+
+| 操作 | ショートカット | 選択拡張付き |
+| :--- | :--- | :--- |
+| 文字・行移動 | `←` / `→` / `↑` / `↓` | `Shift` + 矢印キー |
+| 単語単位で移動 | `Ctrl+←` / `Ctrl+→` | `Ctrl+Shift+←` / `Ctrl+Shift+→` |
+| 行の先頭（スマート Home: インデント先頭 ⇄ 0 列目） | `Home` | `Shift+Home` |
+| 行の末尾 | `End` | `Shift+End` |
+| ファイルの先頭（一番上） | `Ctrl+Home` | `Ctrl+Shift+Home` |
+| ファイルの末尾（一番下） | `Ctrl+End` | `Ctrl+Shift+End` |
+| 1 ページ上 / 下へ移動 | `PageUp` / `PageDown` | `Shift+PageUp` / `Shift+PageDown` |
+| 全選択 | `Ctrl+A` | — |
+| 選択解除（検索バー表示中は閉じる） | `Esc` | — |
+
 ### エディタ操作
 
 | 操作 | 標準端末キー | Kitty 拡張（対応端末） |
@@ -122,8 +136,6 @@ terminal-editor <dir> <file1> [...]    # ワークスペースルートと開く
 | ファイルツリー | `↑`/`↓` 移動、`→` 展開、`←` 折りたたむ/親、`Enter` 開閉/開く、`Esc` エディタへ戻る |
 | Markdown 整形設定 | `↑`/`k`・`↓`/`j` 移動、`Space`/`Enter`/クリックで切替、`Esc`/`q` 閉じる |
 | 未保存確認ダイアログ | `←`/`→`・`Tab` 移動、`Enter` 実行、`S` 保存、`D`/`N` 破棄、`Esc`/`C` キャンセル |
-
-> 矢印キー・`Home`/`End`・`PageUp`/`PageDown`・`Ctrl+Left/Right/Home/End` は `Shift` と組み合わせることで選択範囲を拡張できます。
 
 ---
 
