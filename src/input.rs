@@ -44,6 +44,8 @@ pub enum Action {
     OpenReplace,
     ToggleSoftWrap,
     ToggleWhitespace,
+    ToggleComment,
+    OpenGitPanel,
     FormatMarkdown,
     OpenMarkdownSettings,
     TriggerCompletion,
@@ -88,6 +90,8 @@ pub fn map_key_event(key: KeyEvent) -> Option<Action> {
                     (',', false) => return Some(Action::OpenMarkdownSettings),
                     (' ', false) => return Some(Action::TriggerCompletion),
                     ('t', false) | ('`', false) => return Some(Action::OpenTerminal),
+                    ('/', false) | ('_', false) => return Some(Action::ToggleComment),
+                    ('g', false) => return Some(Action::OpenGitPanel),
                     _ => {}
                 }
             }
@@ -262,6 +266,18 @@ mod tests {
         assert_eq!(
             map_key_event(key(KeyCode::Char('t'), KeyModifiers::ALT)),
             Some(Action::OpenTerminal)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('/'), KeyModifiers::CONTROL)),
+            Some(Action::ToggleComment)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('_'), KeyModifiers::CONTROL)),
+            Some(Action::ToggleComment)
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+            Some(Action::OpenGitPanel)
         );
     }
 }

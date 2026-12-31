@@ -155,6 +155,7 @@ fn main() -> Result<()> {
     let mut app = App::new(targets.workspace_root, targets.files);
 
     while !app.should_quit {
+        app.poll_background_tasks();
         if terminal_editor::shell::take_external_interrupt() {
             app.request_quit();
             if app.should_quit {

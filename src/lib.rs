@@ -10,6 +10,7 @@ pub mod completion;
 pub mod config;
 pub mod editor;
 pub mod file_tree;
+pub mod git;
 pub mod highlight;
 pub mod input;
 pub mod markdown;

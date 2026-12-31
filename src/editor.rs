@@ -5,6 +5,7 @@ use crate::buffer::{
     BufferEdit, Position, Selection, TextBuffer, char_col_to_byte_offset,
     char_col_to_visual_col_str, grapheme_display_width, visual_col_to_char_col_str,
 };
+use crate::highlight::CommentStyle;
 
 const MAX_BRACKET_SCAN_LINES: usize = 10_000;
 
@@ -604,6 +605,299 @@ impl EditorView {
         all_edits
     }
 
+    /// Toggles line or block comments on the current line or selected lines as a single
+    /// undo step, adjusting cursor/selection columns to stay anchored to the content.
+    pub fn toggle_comment(
+        &mut self,
+        buf: &mut TextBuffer,
+        style: CommentStyle,
+    ) -> Vec<BufferEdit> {
+        self.desired_visual_col = None;
+        buf.break_undo_group();
+        let sel = buf.selection();
+        let (start_line, end_line) = affected_line_range(sel);
+
+        let non_empty: Vec<(usize, String)> = (start_line..=end_line)
+            .map(|l| (l, buf.line_str(l)))
+            .filter(|(_, text)| !text.trim().is_empty())
+            .collect();
+
+        let mut all_edits = Vec::new();
+        let mut merged_started = false;
+        // Per-line column adjustment functions captured as (line, edits_in_application_order).
+        enum ColOp {
+            Insert { col: usize, len: usize },
+            Remove { start: usize, len: usize },
+        }
+        let mut line_ops: Vec<(usize, Vec<ColOp>)> = Vec::new();
+
+        match style {
+            CommentStyle::Line(prefix) => {
+                let prefix_chars = prefix.chars().count();
+                if non_empty.is_empty() {
+                    let insert_str = format!("{prefix} ");
+                    let insert_len = prefix_chars + 1;
+                    let edits = buf.replace_range_compound(
+                        Position::new(start_line, 0),
+                        Position::new(start_line, 0),
+                        &insert_str,
+                        None,
+                        false,
+                    );
+                    all_edits.extend(edits);
+                    line_ops.push((
+                        start_line,
+                        vec![ColOp::Insert {
+                            col: 0,
+                            len: insert_len,
+                        }],
+                    ));
+                } else {
+                    let all_commented = non_empty
+                        .iter()
+                        .all(|(_, text)| text.trim_start_matches([' ', '\t']).starts_with(prefix));
+
+                    if all_commented {
+                        for (line, text) in &non_empty {
+                            let ws_chars = leading_indent_chars(text);
+                            let after_ws = text.trim_start_matches([' ', '\t']);
+                            let remove_chars = if after_ws
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| rest.starts_with(' '))
+                            {
+                                prefix_chars + 1
+                            } else {
+                                prefix_chars
+                            };
+                            let edits = buf.replace_range_compound(
+                                Position::new(*line, ws_chars),
+                                Position::new(*line, ws_chars + remove_chars),
+                                "",
+                                None,
+                                merged_started,
+                            );
+                            merged_started = true;
+                            all_edits.extend(edits);
+                            line_ops.push((
+                                *line,
+                                vec![ColOp::Remove {
+                                    start: ws_chars,
+                                    len: remove_chars,
+                                }],
+                            ));
+                        }
+                    } else {
+                        let min_indent = non_empty
+                            .iter()
+                            .map(|(_, text)| leading_indent_chars(text))
+                            .min()
+                            .unwrap_or(0);
+                        let insert_str = format!("{prefix} ");
+                        let insert_len = prefix_chars + 1;
+                        for (line, _) in &non_empty {
+                            let edits = buf.replace_range_compound(
+                                Position::new(*line, min_indent),
+                                Position::new(*line, min_indent),
+                                &insert_str,
+                                None,
+                                merged_started,
+                            );
+                            merged_started = true;
+                            all_edits.extend(edits);
+                            line_ops.push((
+                                *line,
+                                vec![ColOp::Insert {
+                                    col: min_indent,
+                                    len: insert_len,
+                                }],
+                            ));
+                        }
+                    }
+                }
+            }
+            CommentStyle::Block(open, close) => {
+                let open_chars = open.chars().count();
+                let close_chars = close.chars().count();
+                if non_empty.is_empty() {
+                    let insert_str = format!("{open} {close}");
+                    let total_len = open_chars + 1 + close_chars;
+                    let after_sel = if sel.is_empty() {
+                        Some(Selection::collapsed(Position::new(
+                            start_line,
+                            open_chars + 1,
+                        )))
+                    } else {
+                        None
+                    };
+                    let edits = buf.replace_range_compound(
+                        Position::new(start_line, 0),
+                        Position::new(start_line, 0),
+                        &insert_str,
+                        after_sel,
+                        false,
+                    );
+                    all_edits.extend(edits);
+                    if !sel.is_empty() {
+                        line_ops.push((
+                            start_line,
+                            vec![ColOp::Insert {
+                                col: 0,
+                                len: total_len,
+                            }],
+                        ));
+                    } else {
+                        return all_edits;
+                    }
+                } else {
+                    let all_commented = non_empty.iter().all(|(_, text)| {
+                        let trimmed = text.trim();
+                        trimmed.len() >= open.len() + close.len()
+                            && trimmed.starts_with(open)
+                            && trimmed.ends_with(close)
+                    });
+
+                    if all_commented {
+                        for (line, text) in &non_empty {
+                            let open_start_char =
+                                text.chars().take_while(|c| c.is_whitespace()).count();
+                            let trimmed_start = text.trim_start();
+                            let trimmed_end = text.trim_end_matches(char::is_whitespace);
+                            let close_end_char = trimmed_end.chars().count();
+                            let close_start_char = close_end_char.saturating_sub(close_chars);
+
+                            let remove_open_chars = if trimmed_start
+                                .strip_prefix(open)
+                                .is_some_and(|rest| rest.starts_with(' '))
+                                && open_start_char + open_chars < close_start_char
+                            {
+                                open_chars + 1
+                            } else {
+                                open_chars
+                            };
+                            let open_remove_end = open_start_char + remove_open_chars;
+
+                            let remove_close_chars = if close_start_char > open_remove_end
+                                && trimmed_end
+                                    .strip_suffix(close)
+                                    .is_some_and(|before| before.ends_with(' '))
+                            {
+                                close_chars + 1
+                            } else {
+                                close_chars
+                            };
+                            let close_remove_start = close_end_char - remove_close_chars;
+
+                            // Remove closing delimiter before opening delimiter to keep indices valid.
+                            let close_edits = buf.replace_range_compound(
+                                Position::new(*line, close_remove_start),
+                                Position::new(*line, close_end_char),
+                                "",
+                                None,
+                                merged_started,
+                            );
+                            merged_started = true;
+                            all_edits.extend(close_edits);
+
+                            let open_edits = buf.replace_range_compound(
+                                Position::new(*line, open_start_char),
+                                Position::new(*line, open_remove_end),
+                                "",
+                                None,
+                                merged_started,
+                            );
+                            all_edits.extend(open_edits);
+
+                            line_ops.push((
+                                *line,
+                                vec![
+                                    ColOp::Remove {
+                                        start: close_remove_start,
+                                        len: remove_close_chars,
+                                    },
+                                    ColOp::Remove {
+                                        start: open_start_char,
+                                        len: remove_open_chars,
+                                    },
+                                ],
+                            ));
+                        }
+                    } else {
+                        let open_str = format!("{open} ");
+                        let close_str = format!(" {close}");
+                        let open_len = open_chars + 1;
+                        for (line, text) in &non_empty {
+                            let ws_chars = leading_indent_chars(text);
+                            let line_len = text.chars().count();
+
+                            // Insert closing delimiter before opening delimiter to keep indices valid.
+                            let close_edits = buf.replace_range_compound(
+                                Position::new(*line, line_len),
+                                Position::new(*line, line_len),
+                                &close_str,
+                                None,
+                                merged_started,
+                            );
+                            merged_started = true;
+                            all_edits.extend(close_edits);
+
+                            let open_edits = buf.replace_range_compound(
+                                Position::new(*line, ws_chars),
+                                Position::new(*line, ws_chars),
+                                &open_str,
+                                None,
+                                merged_started,
+                            );
+                            all_edits.extend(open_edits);
+
+                            line_ops.push((
+                                *line,
+                                vec![ColOp::Insert {
+                                    col: ws_chars,
+                                    len: open_len,
+                                }],
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !all_edits.is_empty() {
+            let adj = |pos: Position| -> Position {
+                let Some((_, ops)) = line_ops.iter().find(|(l, _)| *l == pos.line) else {
+                    return pos;
+                };
+                let mut col = pos.col;
+                for op in ops {
+                    match *op {
+                        ColOp::Insert {
+                            col: insert_col,
+                            len,
+                        } => {
+                            if col >= insert_col {
+                                col += len;
+                            }
+                        }
+                        ColOp::Remove { start, len } => {
+                            if col >= start + len {
+                                col -= len;
+                            } else if col > start {
+                                col = start;
+                            }
+                        }
+                    }
+                }
+                Position::new(pos.line, col)
+            };
+            buf.set_selection(Selection {
+                anchor: adj(sel.anchor),
+                head: adj(sel.head),
+            });
+        }
+
+        all_edits
+    }
+
     /// Ensures the cursor stays inside the visible non-wrapped viewport.
     pub fn ensure_cursor_visible_basic(
         &mut self,
@@ -1176,6 +1470,10 @@ pub fn find_matching_bracket(buf: &TextBuffer, cursor: Position) -> Option<(Posi
     None
 }
 
+fn leading_indent_chars(s: &str) -> usize {
+    s.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+}
+
 fn affected_line_range(sel: Selection) -> (usize, usize) {
     let (start, end) = sel.range();
     let end_line = if end.line > start.line && end.col == 0 {
@@ -1472,5 +1770,171 @@ mod tests {
         // Single undo reverts entire replace_all
         buf.undo();
         assert_eq!(buf.line_str(0), "qux bar foo baz foo");
+    }
+
+    #[test]
+    fn toggle_comment_single_line_round_trip() {
+        let mut buf = TextBuffer::from_str("    let x = 1;");
+        let mut view = EditorView::default();
+        buf.set_cursor(Position::new(0, 8)); // on 'x'
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(buf.line_str(0), "    // let x = 1;");
+        assert_eq!(buf.cursor(), Position::new(0, 11));
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(buf.line_str(0), "    let x = 1;");
+        assert_eq!(buf.cursor(), Position::new(0, 8));
+    }
+
+    #[test]
+    fn toggle_comment_multiline_min_indent_skips_blank_and_single_undo() {
+        let mut buf = TextBuffer::from_str("    fn a() {\n\n        let x = 1;\n    }");
+        let mut view = EditorView::default();
+        buf.set_selection(Selection {
+            anchor: Position::new(0, 4),
+            head: Position::new(3, 5),
+        });
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(
+            buf.to_string_with_line_ending(),
+            "    // fn a() {\n\n    //     let x = 1;\n    // }"
+        );
+        assert_eq!(
+            buf.selection(),
+            Selection {
+                anchor: Position::new(0, 7),
+                head: Position::new(3, 8),
+            }
+        );
+
+        // Single undo reverts all commented lines
+        buf.undo();
+        assert_eq!(
+            buf.to_string_with_line_ending(),
+            "    fn a() {\n\n        let x = 1;\n    }"
+        );
+
+        // Redo then uncomment all lines in one toggle
+        buf.redo();
+        buf.set_selection(Selection {
+            anchor: Position::new(0, 7),
+            head: Position::new(3, 8),
+        });
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(
+            buf.to_string_with_line_ending(),
+            "    fn a() {\n\n        let x = 1;\n    }"
+        );
+    }
+
+    #[test]
+    fn toggle_comment_mixed_lines_comments_all() {
+        let mut buf = TextBuffer::from_str("# already\nnot yet");
+        let mut view = EditorView::default();
+        buf.set_selection(Selection {
+            anchor: Position::new(0, 0),
+            head: Position::new(1, 7),
+        });
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("#"));
+        assert_eq!(buf.to_string_with_line_ending(), "# # already\n# not yet");
+    }
+
+    #[test]
+    fn toggle_comment_uncomments_without_trailing_space() {
+        let mut buf = TextBuffer::from_str("#foo\n# bar");
+        let mut view = EditorView::default();
+        buf.set_selection(Selection {
+            anchor: Position::new(0, 0),
+            head: Position::new(1, 5),
+        });
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("#"));
+        assert_eq!(buf.to_string_with_line_ending(), "foo\nbar");
+    }
+
+    #[test]
+    fn toggle_comment_block_html_and_css_single_and_multiline() {
+        let mut html = TextBuffer::from_str("  <p>hi</p>");
+        let mut view = EditorView::default();
+        html.set_selection(Selection {
+            anchor: Position::new(0, 2),
+            head: Position::new(0, 11),
+        });
+
+        view.toggle_comment(&mut html, CommentStyle::Block("<!--", "-->"));
+        assert_eq!(html.line_str(0), "  <!-- <p>hi</p> -->");
+        assert_eq!(
+            html.selection(),
+            Selection {
+                anchor: Position::new(0, 7),
+                head: Position::new(0, 16),
+            }
+        );
+
+        view.toggle_comment(&mut html, CommentStyle::Block("<!--", "-->"));
+        assert_eq!(html.line_str(0), "  <p>hi</p>");
+        assert_eq!(
+            html.selection(),
+            Selection {
+                anchor: Position::new(0, 2),
+                head: Position::new(0, 11),
+            }
+        );
+
+        let mut css = TextBuffer::from_str("color: red;\nmargin: 0;");
+        css.set_selection(Selection {
+            anchor: Position::new(0, 0),
+            head: Position::new(1, 10),
+        });
+        view.toggle_comment(&mut css, CommentStyle::Block("/*", "*/"));
+        assert_eq!(
+            css.to_string_with_line_ending(),
+            "/* color: red; */\n/* margin: 0; */"
+        );
+        view.toggle_comment(&mut css, CommentStyle::Block("/*", "*/"));
+        assert_eq!(css.to_string_with_line_ending(), "color: red;\nmargin: 0;");
+
+        // Single undo reverts full multi-line block uncomment
+        css.undo();
+        assert_eq!(
+            css.to_string_with_line_ending(),
+            "/* color: red; */\n/* margin: 0; */"
+        );
+    }
+
+    #[test]
+    fn toggle_comment_japanese_wide_chars_and_selection() {
+        let mut buf = TextBuffer::from_str("  let メッセージ = \"こんにちは\";");
+        let mut view = EditorView::default();
+        buf.set_selection(Selection {
+            anchor: Position::new(0, 6), // 'メ'
+            head: Position::new(0, 11),  // end of 'メッセージ'
+        });
+        assert_eq!(buf.selected_text().as_deref(), Some("メッセージ"));
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(buf.line_str(0), "  // let メッセージ = \"こんにちは\";");
+        assert_eq!(buf.selected_text().as_deref(), Some("メッセージ"));
+
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(buf.line_str(0), "  let メッセージ = \"こんにちは\";");
+        assert_eq!(buf.selected_text().as_deref(), Some("メッセージ"));
+    }
+
+    #[test]
+    fn toggle_comment_blank_lines() {
+        let mut buf = TextBuffer::from_str("");
+        let mut view = EditorView::default();
+        view.toggle_comment(&mut buf, CommentStyle::Line("//"));
+        assert_eq!(buf.line_str(0), "// ");
+        assert_eq!(buf.cursor(), Position::new(0, 3));
+
+        let mut html = TextBuffer::from_str("");
+        view.toggle_comment(&mut html, CommentStyle::Block("<!--", "-->"));
+        assert_eq!(html.line_str(0), "<!-- -->");
+        assert_eq!(html.cursor(), Position::new(0, 5));
     }
 }

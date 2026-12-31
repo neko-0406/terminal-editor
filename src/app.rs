@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -13,7 +14,10 @@ use crate::completion::{COMPLETION_MAX_VISIBLE_ROWS, CompletionState, is_ident_c
 use crate::config::{AppConfig, MarkdownFormatConfig};
 use crate::editor::{EditorView, SearchField, SearchState, wrapped_xy_to_position};
 use crate::file_tree::FileTree;
-use crate::highlight::{Highlighter, LanguageId};
+use crate::git::{
+    self, GitFileSection, GitGraphLine, GitStatusSnapshot,
+};
+use crate::highlight::{CommentStyle, Highlighter, LanguageId};
 use crate::input::{Action, map_key_event};
 use crate::markdown::{format_markdown_buffer, format_table_at_line};
 use crate::palette::{CommandId, Palette, PalettePayload};
@@ -88,6 +92,90 @@ pub enum Focus {
     ConfirmDialog,
     SaveAsPrompt,
     MarkdownSettings,
+    GitPanel,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum GitPanelTab {
+    Changes,
+    Graph,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum GitPanelFocus {
+    FileList,
+    CommitInput,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum GitPanelAction {
+    StageAll,
+    UnstageAll,
+    Commit,
+    Push,
+    Refresh,
+}
+
+/// UI state for the Git Source Control modal (`Ctrl+G`).
+#[derive(Debug, Clone)]
+pub struct GitPanelState {
+    pub tab: GitPanelTab,
+    pub snapshot: GitStatusSnapshot,
+    pub selected: usize,
+    pub scroll_y: usize,
+    pub graph_lines: Vec<GitGraphLine>,
+    pub graph_selected: usize,
+    pub graph_scroll_y: usize,
+    pub focus: GitPanelFocus,
+    pub commit_message: String,
+    pub commit_cursor: usize,
+    pub last_output: Option<String>,
+    pub last_error: Option<String>,
+    pub pushing: bool,
+}
+
+impl Default for GitPanelState {
+    fn default() -> Self {
+        Self {
+            tab: GitPanelTab::Changes,
+            snapshot: GitStatusSnapshot::default(),
+            selected: 0,
+            scroll_y: 0,
+            graph_lines: Vec::new(),
+            graph_selected: 0,
+            graph_scroll_y: 0,
+            focus: GitPanelFocus::FileList,
+            commit_message: String::new(),
+            commit_cursor: 0,
+            last_output: None,
+            last_error: None,
+            pushing: false,
+        }
+    }
+}
+
+impl GitPanelState {
+    pub fn ensure_file_visible(&mut self, max_rows: usize) {
+        if max_rows == 0 {
+            return;
+        }
+        if self.selected < self.scroll_y {
+            self.scroll_y = self.selected;
+        } else if self.selected >= self.scroll_y + max_rows {
+            self.scroll_y = self.selected + 1 - max_rows;
+        }
+    }
+
+    pub fn ensure_graph_visible(&mut self, max_rows: usize) {
+        if max_rows == 0 {
+            return;
+        }
+        if self.graph_selected < self.graph_scroll_y {
+            self.graph_scroll_y = self.graph_selected;
+        } else if self.graph_selected >= self.graph_scroll_y + max_rows {
+            self.graph_scroll_y = self.graph_selected + 1 - max_rows;
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -126,6 +214,7 @@ pub struct UiLayout {
     pub tab_rects: Vec<(Rect, Rect)>,
     pub new_tab_rect: Rect,
     pub terminal_btn_rect: Rect,
+    pub git_btn_rect: Rect,
     pub file_tree_area: Option<Rect>,
     pub file_tree_inner: Rect,
     pub editor_area: Rect,
@@ -136,6 +225,12 @@ pub struct UiLayout {
     pub palette_item_rects: Vec<(Rect, usize)>,
     pub settings_popup: Option<Rect>,
     pub settings_item_rects: Vec<(Rect, usize)>,
+    pub git_popup: Option<Rect>,
+    pub git_list_area: Rect,
+    pub git_tab_rects: Vec<(Rect, GitPanelTab)>,
+    pub git_item_rects: Vec<(Rect, usize)>,
+    pub git_commit_input_rect: Option<Rect>,
+    pub git_action_buttons: Vec<(Rect, GitPanelAction)>,
     pub cursor_screen_pos: Option<(u16, u16)>,
     pub completion_popup: Option<Rect>,
     pub completion_item_rects: Vec<(Rect, usize)>,
@@ -152,6 +247,8 @@ pub struct App {
     pub file_tree: FileTree,
     pub palette: Palette,
     pub completion: CompletionState,
+    pub git: GitPanelState,
+    git_push_rx: Option<mpsc::Receiver<Result<String, String>>>,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub save_as: Option<SaveAsState>,
     pub config: AppConfig,
@@ -171,6 +268,7 @@ impl App {
         let mut app = Self::with_clipboard(workspace_root, initial_files, ClipboardManager::new());
         app.config = AppConfig::load_default();
         app.persist_config = true;
+        app.refresh_git_status();
         app
     }
 
@@ -191,6 +289,8 @@ impl App {
             file_tree,
             palette: Palette::new(),
             completion: CompletionState::new(),
+            git: GitPanelState::default(),
+            git_push_rx: None,
             confirm_dialog: None,
             save_as: None,
             config: AppConfig::default(),
@@ -371,9 +471,334 @@ impl App {
     /// Updates file tree and status message after returning from the interactive shell.
     pub fn on_terminal_returned(&mut self, result: std::io::Result<std::process::ExitStatus>) {
         self.file_tree.refresh();
+        self.refresh_git_status();
         match result {
             Ok(status) => self.set_status(format_exit_status_message(&status)),
             Err(err) => self.set_status(format!("Failed to open terminal: {err}")),
+        }
+    }
+
+    /// Polls asynchronous background jobs (e.g. `git push`) without blocking the UI loop.
+    pub fn poll_background_tasks(&mut self) {
+        let finished = match self.git_push_rx.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Git push task disconnected unexpectedly".to_string()))
+                }
+            },
+            None => None,
+        };
+        if let Some(res) = finished {
+            self.git_push_rx = None;
+            self.git.pushing = false;
+            match res {
+                Ok(msg) => {
+                    let summary = msg.lines().next().unwrap_or("Pushed successfully").to_string();
+                    self.git.last_output = Some(summary.clone());
+                    self.git.last_error = None;
+                    self.set_status(format!("Git push: {summary}"));
+                }
+                Err(err) => {
+                    let summary = err.lines().next().unwrap_or("Push failed").to_string();
+                    self.git.last_error = Some(err);
+                    self.git.last_output = None;
+                    self.set_status(format!("Git push failed: {summary}"));
+                }
+            }
+            self.refresh_git_status();
+            if self.focus == Focus::GitPanel && self.git.tab == GitPanelTab::Graph {
+                self.refresh_git_graph();
+            }
+        }
+    }
+
+    /// Refreshes the Git repository status snapshot for `workspace_root`.
+    pub fn refresh_git_status(&mut self) {
+        match git::load_status(&self.workspace_root) {
+            Ok(snapshot) => {
+                let len = snapshot.entries.len();
+                self.git.snapshot = snapshot;
+                if len == 0 {
+                    self.git.selected = 0;
+                    self.git.scroll_y = 0;
+                } else if self.git.selected >= len {
+                    self.git.selected = len - 1;
+                }
+            }
+            Err(err) => {
+                self.git.last_error = Some(err);
+            }
+        }
+    }
+
+    /// Refreshes the Git commit graph lines for the active repository.
+    pub fn refresh_git_graph(&mut self) {
+        let Some(root) = self.git.snapshot.repo_root.clone() else {
+            self.git.graph_lines.clear();
+            self.git.graph_selected = 0;
+            self.git.graph_scroll_y = 0;
+            return;
+        };
+        match git::load_graph(&root, 150) {
+            Ok(lines) => {
+                let len = lines.len();
+                self.git.graph_lines = lines;
+                if len == 0 {
+                    self.git.graph_selected = 0;
+                    self.git.graph_scroll_y = 0;
+                } else if self.git.graph_selected >= len {
+                    self.git.graph_selected = len - 1;
+                }
+            }
+            Err(err) => {
+                self.git.last_error = Some(err);
+            }
+        }
+    }
+
+    /// Opens the Git Source Control modal on the specified tab.
+    pub fn open_git_panel(&mut self, tab: GitPanelTab, focus_commit: bool) {
+        self.completion.close();
+        self.git.tab = tab;
+        self.git.focus = if tab == GitPanelTab::Changes && focus_commit {
+            GitPanelFocus::CommitInput
+        } else {
+            GitPanelFocus::FileList
+        };
+        self.git.last_output = None;
+        self.git.last_error = None;
+        self.refresh_git_status();
+        if tab == GitPanelTab::Graph {
+            self.refresh_git_graph();
+        }
+        self.focus = Focus::GitPanel;
+    }
+
+    /// Closes the Git Source Control modal and returns focus to the editor.
+    pub fn close_git_panel(&mut self) {
+        self.focus = Focus::Editor;
+    }
+
+    fn git_repo_root_or_err(&mut self) -> Option<PathBuf> {
+        if self.git.snapshot.repo_root.is_none() {
+            self.refresh_git_status();
+        }
+        if let Some(root) = self.git.snapshot.repo_root.clone() {
+            Some(root)
+        } else {
+            let msg = "Not a git repository".to_string();
+            self.git.last_error = Some(msg.clone());
+            self.set_status(msg);
+            None
+        }
+    }
+
+    fn git_rel_path_for_active(&self, repo_root: &Path) -> Option<String> {
+        let abs = self.active().doc.path.as_deref()?;
+        let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_abs = std::fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
+        let rel = canon_abs.strip_prefix(&canon_root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    pub fn git_toggle_selected_stage(&mut self) {
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        let Some(entry) = self.git.snapshot.entries.get(self.git.selected).cloned() else {
+            return;
+        };
+        let res = match entry.section {
+            GitFileSection::Staged => git::unstage_file(&root, &entry.path),
+            GitFileSection::Unstaged | GitFileSection::Untracked => {
+                git::stage_file(&root, &entry.path)
+            }
+        };
+        match res {
+            Ok(()) => {
+                let verb = if entry.section == GitFileSection::Staged {
+                    "Unstaged"
+                } else {
+                    "Staged"
+                };
+                self.git.last_output = Some(format!("{verb} {}", entry.path));
+                self.git.last_error = None;
+                self.refresh_git_status();
+            }
+            Err(err) => {
+                self.git.last_error = Some(err.clone());
+                self.set_status(format!("Git error: {err}"));
+            }
+        }
+    }
+
+    pub fn git_stage_current_file(&mut self) {
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        let Some(rel) = self.git_rel_path_for_active(&root) else {
+            self.set_status("Current tab is not a file inside this git repository");
+            return;
+        };
+        match git::stage_file(&root, &rel) {
+            Ok(()) => {
+                self.git.last_output = Some(format!("Staged {rel}"));
+                self.git.last_error = None;
+                self.set_status(format!("Staged {rel}"));
+                self.refresh_git_status();
+            }
+            Err(err) => {
+                self.git.last_error = Some(err.clone());
+                self.set_status(format!("Git stage error: {err}"));
+            }
+        }
+    }
+
+    pub fn git_unstage_current_file(&mut self) {
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        let Some(rel) = self.git_rel_path_for_active(&root) else {
+            self.set_status("Current tab is not a file inside this git repository");
+            return;
+        };
+        match git::unstage_file(&root, &rel) {
+            Ok(()) => {
+                self.git.last_output = Some(format!("Unstaged {rel}"));
+                self.git.last_error = None;
+                self.set_status(format!("Unstaged {rel}"));
+                self.refresh_git_status();
+            }
+            Err(err) => {
+                self.git.last_error = Some(err.clone());
+                self.set_status(format!("Git unstage error: {err}"));
+            }
+        }
+    }
+
+    pub fn git_stage_all(&mut self) {
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        match git::stage_all(&root) {
+            Ok(()) => {
+                self.git.last_output = Some("Staged all changes".to_string());
+                self.git.last_error = None;
+                self.set_status("Staged all changes");
+                self.refresh_git_status();
+            }
+            Err(err) => {
+                self.git.last_error = Some(err.clone());
+                self.set_status(format!("Git stage all error: {err}"));
+            }
+        }
+    }
+
+    pub fn git_unstage_all(&mut self) {
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        match git::unstage_all(&root) {
+            Ok(()) => {
+                self.git.last_output = Some("Unstaged all changes".to_string());
+                self.git.last_error = None;
+                self.set_status("Unstaged all changes");
+                self.refresh_git_status();
+            }
+            Err(err) => {
+                self.git.last_error = Some(err.clone());
+                self.set_status(format!("Git unstage all error: {err}"));
+            }
+        }
+    }
+
+    pub fn git_commit(&mut self) {
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        let msg = self.git.commit_message.trim().to_string();
+        if msg.is_empty() {
+            self.git.last_error = Some("Commit message cannot be empty".to_string());
+            self.git.focus = GitPanelFocus::CommitInput;
+            return;
+        }
+        match git::commit(&root, &msg) {
+            Ok(out) => {
+                let summary = out
+                    .lines()
+                    .next()
+                    .unwrap_or("Committed successfully")
+                    .to_string();
+                self.git.commit_message.clear();
+                self.git.commit_cursor = 0;
+                self.git.focus = GitPanelFocus::FileList;
+                self.git.last_output = Some(summary.clone());
+                self.git.last_error = None;
+                self.set_status(format!("Git commit: {summary}"));
+                self.refresh_git_status();
+                self.refresh_git_graph();
+            }
+            Err(err) => {
+                self.git.last_error = Some(err.clone());
+                self.git.last_output = None;
+                self.set_status(format!("Git commit error: {err}"));
+            }
+        }
+    }
+
+    pub fn git_push(&mut self) {
+        if self.git.pushing {
+            self.set_status("Git push is already running...");
+            return;
+        }
+        let Some(root) = self.git_repo_root_or_err() else {
+            return;
+        };
+        self.git.pushing = true;
+        self.git.last_output = Some("Pushing...".to_string());
+        self.git.last_error = None;
+        self.set_status("Git push started...");
+        self.git_push_rx = Some(git::spawn_push(root));
+    }
+
+    pub fn git_execute_panel_action(&mut self, action: GitPanelAction) {
+        match action {
+            GitPanelAction::StageAll => self.git_stage_all(),
+            GitPanelAction::UnstageAll => self.git_unstage_all(),
+            GitPanelAction::Commit => self.git_commit(),
+            GitPanelAction::Push => self.git_push(),
+            GitPanelAction::Refresh => {
+                self.refresh_git_status();
+                if self.git.tab == GitPanelTab::Graph {
+                    self.refresh_git_graph();
+                }
+                self.git.last_output = Some("Refreshed".to_string());
+                self.git.last_error = None;
+            }
+        }
+    }
+
+    fn git_switch_tab(&mut self, tab: GitPanelTab) {
+        self.git.tab = tab;
+        if tab == GitPanelTab::Graph {
+            self.git.focus = GitPanelFocus::FileList;
+            self.refresh_git_graph();
+        }
+    }
+
+    fn git_open_selected_file(&mut self) {
+        let Some(root) = self.git.snapshot.repo_root.clone() else {
+            return;
+        };
+        let Some(entry) = self.git.snapshot.entries.get(self.git.selected) else {
+            return;
+        };
+        let full = root.join(&entry.path);
+        match self.open_file(&full) {
+            Ok(()) => {}
+            Err(err) => self.set_status(format!("Failed to open {}: {err}", full.display())),
         }
     }
 
@@ -387,6 +812,7 @@ impl App {
             match self.tabs[tab_idx].doc.buffer.save_to_file(&path) {
                 Ok(()) => {
                     self.set_status(format!("Saved {}", self.tabs[tab_idx].doc.title()));
+                    self.refresh_git_status();
                     true
                 }
                 Err(err) => {
@@ -464,6 +890,16 @@ impl App {
                 self.palette.query_cursor += clean.chars().count();
                 self.palette.update_filter();
             }
+            Focus::GitPanel => {
+                if self.git.tab == GitPanelTab::Changes
+                    && self.git.focus == GitPanelFocus::CommitInput
+                {
+                    let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    let b = char_to_byte(&self.git.commit_message, self.git.commit_cursor);
+                    self.git.commit_message.insert_str(b, &clean);
+                    self.git.commit_cursor += clean.chars().count();
+                }
+            }
             Focus::FileTree | Focus::ConfirmDialog | Focus::MarkdownSettings => {}
         }
     }
@@ -473,6 +909,7 @@ impl App {
             Focus::ConfirmDialog => self.handle_confirm_key(key),
             Focus::SaveAsPrompt => self.handle_save_as_key(key),
             Focus::MarkdownSettings => self.handle_settings_key(key),
+            Focus::GitPanel => self.handle_git_panel_key(key),
             Focus::Palette => self.handle_palette_key(key),
             Focus::FileTree => self.handle_file_tree_key(key),
             Focus::SearchBar => self.handle_search_key(key),
@@ -530,6 +967,7 @@ impl App {
                     | Action::OpenQuickOpen
                     | Action::OpenCommandPalette
                     | Action::OpenTerminal
+                    | Action::OpenGitPanel
                     | Action::Quit
             )
         {
@@ -646,6 +1084,14 @@ impl App {
             CommandId::OpenMarkdownSettings => self.execute_action(Action::OpenMarkdownSettings),
             CommandId::TriggerCompletion => self.execute_action(Action::TriggerCompletion),
             CommandId::OpenTerminal => self.execute_action(Action::OpenTerminal),
+            CommandId::ToggleComment => self.execute_action(Action::ToggleComment),
+            CommandId::OpenGitPanel => self.open_git_panel(GitPanelTab::Changes, false),
+            CommandId::OpenGitGraph => self.open_git_panel(GitPanelTab::Graph, false),
+            CommandId::GitStageCurrentFile => self.git_stage_current_file(),
+            CommandId::GitUnstageCurrentFile => self.git_unstage_current_file(),
+            CommandId::GitStageAll => self.git_stage_all(),
+            CommandId::GitCommit => self.open_git_panel(GitPanelTab::Changes, true),
+            CommandId::GitPush => self.git_push(),
         }
     }
 
@@ -773,6 +1219,106 @@ impl App {
                 self.toggle_markdown_setting(idx);
             }
             _ => {}
+        }
+    }
+
+    pub fn handle_git_panel_key(&mut self, key: KeyEvent) {
+        let list_h = self.layout.git_list_area.height.max(1) as usize;
+
+        if self.git.tab == GitPanelTab::Changes && self.git.focus == GitPanelFocus::CommitInput {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+            {
+                let clip = self.clipboard.paste();
+                self.handle_paste_event(&clip);
+                return;
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    if self.git.commit_message.is_empty() {
+                        self.close_git_panel();
+                    } else {
+                        self.git.focus = GitPanelFocus::FileList;
+                    }
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.git.focus = GitPanelFocus::FileList;
+                }
+                KeyCode::Enter => {
+                    self.git_commit();
+                }
+                _ => {
+                    edit_line_input(
+                        &mut self.git.commit_message,
+                        &mut self.git.commit_cursor,
+                        key,
+                    );
+                }
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_git_panel(),
+            KeyCode::Char('1') => self.git_switch_tab(GitPanelTab::Changes),
+            KeyCode::Char('2') => self.git_switch_tab(GitPanelTab::Graph),
+            KeyCode::Char('g') => {
+                let next = match self.git.tab {
+                    GitPanelTab::Changes => GitPanelTab::Graph,
+                    GitPanelTab::Graph => GitPanelTab::Changes,
+                };
+                self.git_switch_tab(next);
+            }
+            KeyCode::Char('r') => self.git_execute_panel_action(GitPanelAction::Refresh),
+            KeyCode::Char('p') => self.git_push(),
+            _ => match self.git.tab {
+                GitPanelTab::Changes => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if self.git.selected > 0 {
+                            self.git.selected -= 1;
+                            self.git.ensure_file_visible(list_h);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if self.git.selected + 1 < self.git.snapshot.entries.len() {
+                            self.git.selected += 1;
+                            self.git.ensure_file_visible(list_h);
+                        }
+                    }
+                    KeyCode::Char(' ') | KeyCode::Enter => self.git_toggle_selected_stage(),
+                    KeyCode::Char('a') => self.git_stage_all(),
+                    KeyCode::Char('u') => self.git_unstage_all(),
+                    KeyCode::Char('c') | KeyCode::Tab => {
+                        self.git.focus = GitPanelFocus::CommitInput;
+                    }
+                    KeyCode::Char('o') => self.git_open_selected_file(),
+                    _ => {}
+                },
+                GitPanelTab::Graph => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if self.git.graph_selected > 0 {
+                            self.git.graph_selected -= 1;
+                            self.git.ensure_graph_visible(list_h);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if self.git.graph_selected + 1 < self.git.graph_lines.len() {
+                            self.git.graph_selected += 1;
+                            self.git.ensure_graph_visible(list_h);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.git.graph_selected = self.git.graph_selected.saturating_sub(list_h);
+                        self.git.ensure_graph_visible(list_h);
+                    }
+                    KeyCode::PageDown => {
+                        let max_idx = self.git.graph_lines.len().saturating_sub(1);
+                        self.git.graph_selected = (self.git.graph_selected + list_h).min(max_idx);
+                        self.git.ensure_graph_visible(list_h);
+                    }
+                    _ => {}
+                },
+            },
         }
     }
 
@@ -1232,6 +1778,17 @@ impl App {
             Action::OpenMarkdownSettings => self.open_markdown_settings(),
             Action::TriggerCompletion => self.trigger_completion(true),
             Action::OpenTerminal => self.request_open_terminal(),
+            Action::ToggleComment => {
+                let tab = self.active_mut();
+                let style = CommentStyle::for_language_and_path(
+                    tab.doc.highlighter.language(),
+                    tab.doc.path.as_deref(),
+                );
+                let edits = tab.view.toggle_comment(&mut tab.doc.buffer, style);
+                self.on_buffer_edits(&edits);
+                self.ensure_active_cursor_visible();
+            }
+            Action::OpenGitPanel => self.open_git_panel(GitPanelTab::Changes, false),
         }
     }
 
@@ -1312,6 +1869,78 @@ impl App {
             return;
         }
 
+        if self.focus == Focus::GitPanel {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    for (rect, tab) in self.layout.git_tab_rects.clone() {
+                        if rect_contains(rect, x, y) {
+                            self.git_switch_tab(tab);
+                            return;
+                        }
+                    }
+                    if self.git.tab == GitPanelTab::Changes {
+                        if self
+                            .layout
+                            .git_commit_input_rect
+                            .is_some_and(|r| rect_contains(r, x, y))
+                        {
+                            self.git.focus = GitPanelFocus::CommitInput;
+                            return;
+                        }
+                        for (rect, action) in self.layout.git_action_buttons.clone() {
+                            if rect_contains(rect, x, y) {
+                                self.git_execute_panel_action(action);
+                                return;
+                            }
+                        }
+                        for (rect, entry_idx) in self.layout.git_item_rects.clone() {
+                            if rect_contains(rect, x, y) {
+                                self.git.focus = GitPanelFocus::FileList;
+                                self.git.selected = entry_idx;
+                                self.git_toggle_selected_stage();
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(popup) = self.layout.git_popup
+                        && !rect_contains(popup, x, y)
+                    {
+                        self.close_git_panel();
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    let list_h = self.layout.git_list_area.height.max(1) as usize;
+                    match self.git.tab {
+                        GitPanelTab::Changes => {
+                            self.git.selected = self.git.selected.saturating_sub(3);
+                            self.git.ensure_file_visible(list_h);
+                        }
+                        GitPanelTab::Graph => {
+                            self.git.graph_selected = self.git.graph_selected.saturating_sub(3);
+                            self.git.ensure_graph_visible(list_h);
+                        }
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    let list_h = self.layout.git_list_area.height.max(1) as usize;
+                    match self.git.tab {
+                        GitPanelTab::Changes => {
+                            let max_idx = self.git.snapshot.entries.len().saturating_sub(1);
+                            self.git.selected = (self.git.selected + 3).min(max_idx);
+                            self.git.ensure_file_visible(list_h);
+                        }
+                        GitPanelTab::Graph => {
+                            let max_idx = self.git.graph_lines.len().saturating_sub(1);
+                            self.git.graph_selected = (self.git.graph_selected + 3).min(max_idx);
+                            self.git.ensure_graph_visible(list_h);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if !matches!(self.focus, Focus::Editor | Focus::SearchBar | Focus::FileTree) {
             return;
         }
@@ -1383,6 +2012,10 @@ impl App {
                     }
                     if rect_contains(self.layout.terminal_btn_rect, x, y) {
                         self.request_open_terminal();
+                        return;
+                    }
+                    if rect_contains(self.layout.git_btn_rect, x, y) {
+                        self.open_git_panel(GitPanelTab::Changes, false);
                         return;
                     }
                     for (idx, (tab_rect, close_rect)) in
@@ -1946,5 +2579,93 @@ mod tests {
         )));
         let msg = app.current_status_message().unwrap_or("");
         assert!(msg.contains("Failed to open terminal"));
+    }
+
+    #[test]
+    fn toggle_comment_respects_language_and_selection_in_app() {
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        let tab = app.active_mut();
+        tab.doc
+            .highlighter
+            .set_language_from_path(Path::new("main.rs"), tab.doc.buffer.rope());
+        tab.doc.buffer.insert_str("let a = 1;\nlet b = 2;");
+        tab.doc.buffer.set_selection(Selection {
+            anchor: Position::new(0, 0),
+            head: Position::new(1, 10),
+        });
+
+        // Ctrl+/ comments both lines using //
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.active().doc.buffer.rope().to_string(),
+            "// let a = 1;\n// let b = 2;"
+        );
+
+        // Ctrl+_ (standard terminal fallback for Ctrl+/) uncomments both lines
+        app.handle_key(KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.active().doc.buffer.rope().to_string(),
+            "let a = 1;\nlet b = 2;"
+        );
+    }
+
+    #[test]
+    fn git_panel_stage_commit_and_graph_tab_flow() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("terminal_editor_app_git_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _ = git::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        let _ = git::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        let _ = git::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+        std::fs::write(dir.join("hello.rs"), "fn main() {}\n").unwrap();
+
+        let mut app = App::with_clipboard(dir.clone(), Vec::new(), ClipboardManager::in_memory());
+
+        // Open Git panel with Ctrl+G
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::GitPanel);
+        assert_eq!(app.git.tab, GitPanelTab::Changes);
+        assert_eq!(app.git.snapshot.untracked_count(), 1);
+
+        // Stage selected file with Space
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.git.snapshot.staged_count(), 1);
+        assert_eq!(app.git.snapshot.untracked_count(), 0);
+
+        // Focus commit input with 'c', type message, commit with Enter
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.git.focus, GitPanelFocus::CommitInput);
+        for ch in "feat: initial commit".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.git.snapshot.entries.is_empty());
+        assert!(app.git.commit_message.is_empty());
+
+        // Switch to Graph tab with 'g' and verify commit is visible
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.git.tab, GitPanelTab::Graph);
+        assert!(
+            app.git
+                .graph_lines
+                .iter()
+                .any(|l| l.subject == "feat: initial commit")
+        );
+
+        // Switch back with '1' and close with Esc
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.git.tab, GitPanelTab::Changes);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Editor);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

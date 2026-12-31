@@ -108,6 +108,61 @@ impl LanguageId {
     }
 }
 
+/// Language-appropriate comment syntax used for toggling comments (`Ctrl+/`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CommentStyle {
+    /// Line comment prefix (e.g. `"//"`, `"#"`, `"--"`).
+    Line(&'static str),
+    /// Block comment delimiters (e.g. `("<!--", "-->")`, `("/*", "*/")`).
+    Block(&'static str, &'static str),
+}
+
+impl CommentStyle {
+    /// Resolves the comment syntax for a given `LanguageId` and optional file path.
+    pub fn for_language_and_path(lang: LanguageId, path: Option<&Path>) -> Self {
+        match lang {
+            LanguageId::Rust
+            | LanguageId::JavaScript
+            | LanguageId::TypeScript
+            | LanguageId::Tsx
+            | LanguageId::Json => Self::Line("//"),
+            LanguageId::Python | LanguageId::Toml => Self::Line("#"),
+            LanguageId::Markdown => Self::Block("<!--", "-->"),
+            LanguageId::PlainText => {
+                if let Some(p) = path {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        match name.to_ascii_lowercase().as_str() {
+                            "dockerfile" | "makefile" | ".gitignore" | ".gitattributes"
+                            | ".editorconfig" | ".env" => return Self::Line("#"),
+                            _ => {}
+                        }
+                    }
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        match ext.to_ascii_lowercase().as_str() {
+                            "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "go" | "java" | "kt"
+                            | "kts" | "swift" | "cs" | "dart" | "zig" | "scala" | "php"
+                            | "jsonc" | "scss" | "less" => return Self::Line("//"),
+                            "sh" | "bash" | "zsh" | "fish" | "yaml" | "yml" | "rb" | "pl" | "r"
+                            | "ini" | "cfg" | "conf" | "env" | "ps1" | "tf" => {
+                                return Self::Line("#");
+                            }
+                            "sql" | "lua" | "hs" | "elm" => return Self::Line("--"),
+                            "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => {
+                                return Self::Block("<!--", "-->");
+                            }
+                            "css" => return Self::Block("/*", "*/"),
+                            "asm" | "s" | "lisp" | "clj" | "el" => return Self::Line(";"),
+                            "tex" | "latex" | "erl" => return Self::Line("%"),
+                            _ => {}
+                        }
+                    }
+                }
+                Self::Line("#")
+            }
+        }
+    }
+}
+
 struct RopeTextProvider<'a>(&'a Rope);
 
 impl<'a> TextProvider<&'a [u8]> for RopeTextProvider<'a> {
@@ -735,5 +790,87 @@ mod tests {
         let inc_spans = inc.highlight_lines(buf.rope(), 0, buf.len_lines());
         let full_spans = full.highlight_lines(buf.rope(), 0, buf.len_lines());
         assert_eq!(inc_spans, full_spans);
+    }
+
+    #[test]
+    fn comment_style_for_known_languages() {
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::Rust, None),
+            CommentStyle::Line("//")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::JavaScript, None),
+            CommentStyle::Line("//")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::TypeScript, None),
+            CommentStyle::Line("//")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::Tsx, None),
+            CommentStyle::Line("//")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::Json, None),
+            CommentStyle::Line("//")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::Python, None),
+            CommentStyle::Line("#")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::Toml, None),
+            CommentStyle::Line("#")
+        );
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::Markdown, None),
+            CommentStyle::Block("<!--", "-->")
+        );
+    }
+
+    #[test]
+    fn comment_style_for_plaintext_filenames_and_extensions() {
+        let cases: &[(&str, CommentStyle)] = &[
+            ("Dockerfile", CommentStyle::Line("#")),
+            ("Makefile", CommentStyle::Line("#")),
+            (".gitignore", CommentStyle::Line("#")),
+            (".gitattributes", CommentStyle::Line("#")),
+            (".editorconfig", CommentStyle::Line("#")),
+            (".env", CommentStyle::Line("#")),
+            ("main.c", CommentStyle::Line("//")),
+            ("main.CPP", CommentStyle::Line("//")),
+            ("main.go", CommentStyle::Line("//")),
+            ("App.java", CommentStyle::Line("//")),
+            ("script.kt", CommentStyle::Line("//")),
+            ("styles.scss", CommentStyle::Line("//")),
+            ("run.sh", CommentStyle::Line("#")),
+            ("config.yaml", CommentStyle::Line("#")),
+            ("config.YML", CommentStyle::Line("#")),
+            ("main.tf", CommentStyle::Line("#")),
+            ("query.sql", CommentStyle::Line("--")),
+            ("init.lua", CommentStyle::Line("--")),
+            ("Main.hs", CommentStyle::Line("--")),
+            ("index.html", CommentStyle::Block("<!--", "-->")),
+            ("icon.svg", CommentStyle::Block("<!--", "-->")),
+            ("App.vue", CommentStyle::Block("<!--", "-->")),
+            ("App.svelte", CommentStyle::Block("<!--", "-->")),
+            ("style.css", CommentStyle::Block("/*", "*/")),
+            ("boot.asm", CommentStyle::Line(";")),
+            ("init.el", CommentStyle::Line(";")),
+            ("paper.tex", CommentStyle::Line("%")),
+            ("mod.erl", CommentStyle::Line("%")),
+            ("unknown.xyz", CommentStyle::Line("#")),
+        ];
+        for (file, expected) in cases {
+            assert_eq!(
+                CommentStyle::for_language_and_path(LanguageId::PlainText, Some(Path::new(file))),
+                *expected,
+                "unexpected comment style for {file}"
+            );
+        }
+        assert_eq!(
+            CommentStyle::for_language_and_path(LanguageId::PlainText, None),
+            CommentStyle::Line("#")
+        );
     }
 }

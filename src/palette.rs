@@ -35,6 +35,14 @@ pub enum CommandId {
     OpenMarkdownSettings,
     TriggerCompletion,
     OpenTerminal,
+    ToggleComment,
+    OpenGitPanel,
+    OpenGitGraph,
+    GitStageCurrentFile,
+    GitUnstageCurrentFile,
+    GitStageAll,
+    GitCommit,
+    GitPush,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +144,30 @@ impl Palette {
                 "Ctrl+T / Ctrl+` / Alt+T",
                 CommandId::OpenTerminal,
             ),
+            (
+                "Edit: Toggle Line Comment",
+                "Ctrl+/",
+                CommandId::ToggleComment,
+            ),
+            (
+                "Git: Open Source Control",
+                "Ctrl+G",
+                CommandId::OpenGitPanel,
+            ),
+            ("Git: Show Commit Graph", "", CommandId::OpenGitGraph),
+            (
+                "Git: Stage Current File",
+                "",
+                CommandId::GitStageCurrentFile,
+            ),
+            (
+                "Git: Unstage Current File",
+                "",
+                CommandId::GitUnstageCurrentFile,
+            ),
+            ("Git: Stage All Changes", "", CommandId::GitStageAll),
+            ("Git: Commit...", "", CommandId::GitCommit),
+            ("Git: Push", "", CommandId::GitPush),
         ];
 
         self.all_items = cmds
@@ -277,6 +309,27 @@ mod tests {
         assert_eq!(
             pal.selected_payload(),
             Some(PalettePayload::Command(CommandId::OpenTerminal))
+        );
+
+        pal.query = "comment".to_string();
+        pal.update_filter();
+        assert_eq!(
+            pal.selected_payload(),
+            Some(PalettePayload::Command(CommandId::ToggleComment))
+        );
+
+        pal.query = "graph".to_string();
+        pal.update_filter();
+        assert_eq!(
+            pal.selected_payload(),
+            Some(PalettePayload::Command(CommandId::OpenGitGraph))
+        );
+
+        pal.query = "push".to_string();
+        pal.update_filter();
+        assert_eq!(
+            pal.selected_payload(),
+            Some(PalettePayload::Command(CommandId::GitPush))
         );
     }
 

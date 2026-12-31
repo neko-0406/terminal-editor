@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, DialogButton, Focus};
+use crate::app::{App, DialogButton, Focus, GitPanelAction, GitPanelFocus, GitPanelTab};
 use crate::buffer::{Position, grapheme_display_width};
 use crate::completion::{COMPLETION_MAX_VISIBLE_ROWS, CompletionKind};
 use crate::config::MarkdownFormatConfig;
@@ -16,6 +16,7 @@ use crate::editor::{
     SearchField, SearchState, find_matching_bracket, position_to_wrapped_xy,
     render_grapheme_display, slice_chars, wrap_line,
 };
+use crate::git::GitFileSection;
 use crate::palette::PaletteMode;
 
 const BG_TAB_BAR: Color = Color::Rgb(30, 32, 40);
@@ -39,10 +40,17 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.layout.tab_rects.clear();
     app.layout.new_tab_rect = Rect::default();
     app.layout.terminal_btn_rect = Rect::default();
+    app.layout.git_btn_rect = Rect::default();
     app.layout.dialog_buttons.clear();
     app.layout.palette_item_rects.clear();
     app.layout.settings_popup = None;
     app.layout.settings_item_rects.clear();
+    app.layout.git_popup = None;
+    app.layout.git_list_area = Rect::default();
+    app.layout.git_tab_rects.clear();
+    app.layout.git_item_rects.clear();
+    app.layout.git_commit_input_rect = None;
+    app.layout.git_action_buttons.clear();
     app.layout.cursor_screen_pos = None;
     app.layout.completion_popup = None;
     app.layout.completion_item_rects.clear();
@@ -101,6 +109,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Focus::ConfirmDialog => render_confirm_dialog(frame, app, area),
         Focus::SaveAsPrompt => render_save_as_prompt(frame, app, area),
         Focus::MarkdownSettings => render_markdown_settings_modal(frame, app, area),
+        Focus::GitPanel => render_git_panel(frame, app, area),
         Focus::Palette => render_palette_modal(frame, app, area),
         Focus::Editor if app.completion.active => render_completion_popup(frame, app, area),
         Focus::Editor | Focus::FileTree | Focus::SearchBar => {}
@@ -429,8 +438,21 @@ fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             term_lbl,
             Style::default().bg(BG_TAB_BAR).fg(Color::LightCyan),
         ));
+        x_cursor = x_cursor.saturating_add(term_w);
     } else {
         app.layout.terminal_btn_rect = Rect::default();
+    }
+
+    let git_lbl = " [Git] ";
+    let git_w = git_lbl.width() as u16;
+    if app.layout.terminal_btn_rect.width > 0 && x_cursor.saturating_add(git_w) <= max_x {
+        app.layout.git_btn_rect = Rect::new(x_cursor, area.y, git_w, 1);
+        spans.push(Span::styled(
+            git_lbl,
+            Style::default().bg(BG_TAB_BAR).fg(Color::LightYellow),
+        ));
+    } else {
+        app.layout.git_btn_rect = Rect::default();
     }
 
     let line = Line::from(spans);
@@ -743,13 +765,23 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let dirty = if tab.doc.buffer.is_dirty() { " *" } else { "" };
     let vcol = tab.doc.buffer.char_col_to_visual_col(cursor.line, cursor.col);
 
-    let mut left = format!(
-        " [{}{}]  Ln {}, Col {}",
-        tab.doc.title(),
-        dirty,
-        cursor.line + 1,
-        vcol + 1
-    );
+    let mut left = if let Some(badge) = app.git.snapshot.status_badge() {
+        format!(
+            " {badge} | [{}{}]  Ln {}, Col {}",
+            tab.doc.title(),
+            dirty,
+            cursor.line + 1,
+            vcol + 1
+        )
+    } else {
+        format!(
+            " [{}{}]  Ln {}, Col {}",
+            tab.doc.title(),
+            dirty,
+            cursor.line + 1,
+            vcol + 1
+        )
+    };
     if let Some(msg) = app.current_status_message() {
         left.push_str("  |  ");
         left.push_str(msg);
@@ -1082,6 +1114,531 @@ fn render_completion_popup(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
+fn render_git_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let modal_w = 92u16.min(area.width.saturating_sub(4)).max(32);
+    let modal_h = 26u16.min(area.height.saturating_sub(2)).max(10);
+    let popup = centered_rect(modal_w, modal_h, area);
+    app.layout.git_popup = Some(popup);
+    frame.render_widget(Clear, popup);
+
+    let title = match app.git.snapshot.branch.as_deref() {
+        Some(branch) => {
+            let mut sync = Vec::new();
+            if app.git.snapshot.ahead > 0 {
+                sync.push(format!("↑{}", app.git.snapshot.ahead));
+            }
+            if app.git.snapshot.behind > 0 {
+                sync.push(format!("↓{}", app.git.snapshot.behind));
+            }
+            if sync.is_empty() {
+                format!(" Git Source Control — {branch} ")
+            } else {
+                format!(" Git Source Control — {branch} ({}) ", sync.join(" "))
+            }
+        }
+        None => " Git Source Control ".to_string(),
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::LightBlue))
+        .style(Style::default().bg(BG_POPUP).fg(Color::White));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 6 || inner.width < 20 {
+        return;
+    }
+
+    // Tab bar: [1: Changes (N)]  [2: Graph]
+    let total_changes = app.git.snapshot.entries.len();
+    let changes_lbl = format!(" 1: Changes ({total_changes}) ");
+    let graph_lbl = " 2: Graph ";
+    let tab_y = inner.y;
+    let changes_w = changes_lbl.width() as u16;
+    let graph_w = graph_lbl.width() as u16;
+    let changes_rect = Rect::new(inner.x + 1, tab_y, changes_w, 1);
+    let graph_rect = Rect::new(
+        inner.x + 1 + changes_w + 2,
+        tab_y,
+        graph_w.min(inner.width.saturating_sub(changes_w + 3)),
+        1,
+    );
+
+    let active_tab_style = Style::default()
+        .bg(BG_TAB_ACTIVE)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let inactive_tab_style = Style::default().bg(BG_TAB_BAR).fg(Color::Gray);
+
+    frame.render_widget(
+        Paragraph::new(changes_lbl).style(if app.git.tab == GitPanelTab::Changes {
+            active_tab_style
+        } else {
+            inactive_tab_style
+        }),
+        changes_rect,
+    );
+    app.layout
+        .git_tab_rects
+        .push((changes_rect, GitPanelTab::Changes));
+
+    if graph_rect.width > 0 {
+        frame.render_widget(
+            Paragraph::new(graph_lbl).style(if app.git.tab == GitPanelTab::Graph {
+                active_tab_style
+            } else {
+                inactive_tab_style
+            }),
+            graph_rect,
+        );
+        app.layout
+            .git_tab_rects
+            .push((graph_rect, GitPanelTab::Graph));
+    }
+
+    // Separator under tab bar
+    frame.render_widget(
+        Paragraph::new("─".repeat(inner.width as usize))
+            .style(Style::default().fg(Color::DarkGray)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+
+    if !app.git.snapshot.is_repo() {
+        let msg = " Not a git repository. Initialize with `git init` or open a repo directory.";
+        frame.render_widget(
+            Paragraph::new(clip_to_width(msg, inner.width as usize))
+                .style(Style::default().fg(Color::Yellow)),
+            Rect::new(inner.x, inner.y + 3, inner.width, 1),
+        );
+        let footer_y = inner.y + inner.height - 1;
+        frame.render_widget(
+            Paragraph::new(" Esc/q:Close ").style(Style::default().bg(BG_POPUP).fg(Color::DarkGray)),
+            Rect::new(inner.x, footer_y, inner.width, 1),
+        );
+        return;
+    }
+
+    match app.git.tab {
+        GitPanelTab::Changes => render_git_changes_tab(frame, app, inner),
+        GitPanelTab::Graph => render_git_graph_tab(frame, app, inner),
+    }
+}
+
+fn render_git_changes_tab(frame: &mut Frame<'_>, app: &mut App, inner: Rect) {
+    // Layout inside inner:
+    // y+0: tab bar
+    // y+1: separator
+    // y+2 .. list_end: file list
+    // footer rows (5): separator, commit input, action buttons, status/error, help
+    let footer_rows = 5u16.min(inner.height.saturating_sub(3));
+    let list_y = inner.y + 2;
+    let list_h = inner.height.saturating_sub(2 + footer_rows);
+    let list_area = Rect::new(inner.x, list_y, inner.width, list_h);
+    app.layout.git_list_area = list_area;
+
+    if list_h > 0 {
+        // Build visual rows (section headers + entry items)
+        enum DisplayRow {
+            Header(String, Color),
+            Entry(usize),
+            Empty(String),
+        }
+
+        let mut rows: Vec<DisplayRow> = Vec::new();
+        let staged_n = app.git.snapshot.staged_count();
+        let unstaged_n = app.git.snapshot.unstaged_count();
+        let untracked_n = app.git.snapshot.untracked_count();
+
+        if app.git.snapshot.entries.is_empty() {
+            rows.push(DisplayRow::Empty("  Working tree clean".to_string()));
+        } else {
+            let mut cur_section: Option<GitFileSection> = None;
+            for (idx, entry) in app.git.snapshot.entries.iter().enumerate() {
+                if cur_section != Some(entry.section) {
+                    cur_section = Some(entry.section);
+                    let (label, color) = match entry.section {
+                        GitFileSection::Staged => (
+                            format!(" Staged Changes ({staged_n})"),
+                            Color::LightGreen,
+                        ),
+                        GitFileSection::Unstaged => (
+                            format!(" Changes ({unstaged_n})"),
+                            Color::LightYellow,
+                        ),
+                        GitFileSection::Untracked => (
+                            format!(" Untracked ({untracked_n})"),
+                            Color::LightCyan,
+                        ),
+                    };
+                    rows.push(DisplayRow::Header(label, color));
+                }
+                rows.push(DisplayRow::Entry(idx));
+            }
+        }
+
+        app.git.ensure_file_visible(list_h as usize);
+        let selected_row_pos = rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::Entry(i) if *i == app.git.selected))
+            .unwrap_or(0);
+        let max_rows = list_h as usize;
+        let row_scroll = if selected_row_pos >= max_rows {
+            // Keep selected row visible while showing preceding header when possible.
+            selected_row_pos + 1 - max_rows
+        } else {
+            0
+        };
+
+        for screen_row in 0..max_rows {
+            let Some(item) = rows.get(row_scroll + screen_row) else {
+                break;
+            };
+            let rect = Rect::new(inner.x, list_y + screen_row as u16, inner.width, 1);
+            match item {
+                DisplayRow::Header(text, color) => {
+                    frame.render_widget(
+                        Paragraph::new(clip_to_width(text, inner.width as usize))
+                            .style(Style::default().fg(*color).add_modifier(Modifier::BOLD)),
+                        rect,
+                    );
+                }
+                DisplayRow::Empty(text) => {
+                    frame.render_widget(
+                        Paragraph::new(clip_to_width(text, inner.width as usize))
+                            .style(Style::default().fg(Color::DarkGray)),
+                        rect,
+                    );
+                }
+                DisplayRow::Entry(entry_idx) => {
+                    let entry = &app.git.snapshot.entries[*entry_idx];
+                    let is_sel = *entry_idx == app.git.selected;
+                    let marker = if is_sel && app.git.focus == GitPanelFocus::FileList {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    let badge_color = match entry.section {
+                        GitFileSection::Staged => Color::LightGreen,
+                        GitFileSection::Unstaged => Color::LightYellow,
+                        GitFileSection::Untracked => Color::LightCyan,
+                    };
+                    let path_display = match entry.orig_path.as_deref() {
+                        Some(orig) => format!("{orig} -> {}", entry.path),
+                        None => entry.path.clone(),
+                    };
+                    let bg = if is_sel {
+                        if app.git.focus == GitPanelFocus::FileList {
+                            BG_SELECTION
+                        } else {
+                            Color::Rgb(42, 46, 58)
+                        }
+                    } else {
+                        BG_POPUP
+                    };
+                    let prefix = format!(" {marker} [{}] ", entry.status_code);
+                    let avail_w = (inner.width as usize).saturating_sub(prefix.width());
+                    let clipped = clip_to_width(&path_display, avail_w);
+                    let pad = avail_w.saturating_sub(clipped.width());
+                    let line = Line::from(vec![
+                        Span::styled(
+                            prefix,
+                            Style::default()
+                                .bg(bg)
+                                .fg(badge_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{clipped}{}", " ".repeat(pad)),
+                            Style::default().bg(bg).fg(if is_sel {
+                                Color::White
+                            } else {
+                                Color::Gray
+                            }),
+                        ),
+                    ]);
+                    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), rect);
+                    app.layout.git_item_rects.push((rect, *entry_idx));
+                }
+            }
+        }
+    }
+
+    let footer_top = list_y + list_h;
+    // Separator
+    if footer_top < inner.y + inner.height {
+        frame.render_widget(
+            Paragraph::new("─".repeat(inner.width as usize))
+                .style(Style::default().fg(Color::DarkGray)),
+            Rect::new(inner.x, footer_top, inner.width, 1),
+        );
+    }
+
+    // Commit message input
+    let commit_y = footer_top + 1;
+    if commit_y < inner.y + inner.height {
+        let prompt = " Commit message: ";
+        let input_focused = app.git.focus == GitPanelFocus::CommitInput;
+        let input_bg = if input_focused {
+            Color::Rgb(50, 58, 78)
+        } else {
+            Color::Rgb(38, 42, 54)
+        };
+        let rect = Rect::new(inner.x, commit_y, inner.width, 1);
+        app.layout.git_commit_input_rect = Some(rect);
+        let avail = (inner.width as usize).saturating_sub(prompt.width());
+        let clipped_msg = clip_to_width(&app.git.commit_message, avail);
+        let pad = avail.saturating_sub(clipped_msg.width());
+        let line = Line::from(vec![
+            Span::styled(
+                prompt,
+                Style::default()
+                    .bg(input_bg)
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{clipped_msg}{}", " ".repeat(pad)),
+                Style::default().bg(input_bg).fg(Color::White),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), rect);
+
+        if input_focused {
+            let before: String = app
+                .git
+                .commit_message
+                .chars()
+                .take(app.git.commit_cursor)
+                .collect();
+            let cx = inner.x + (prompt.width() + before.width()) as u16;
+            if cx < inner.x + inner.width {
+                frame.set_cursor_position((cx, commit_y));
+            }
+        }
+    }
+
+    // Action buttons
+    let btn_y = footer_top + 2;
+    if btn_y < inner.y + inner.height {
+        let push_lbl = if app.git.pushing {
+            " [Pushing...] "
+        } else {
+            " [Push(p)] "
+        };
+        let buttons = [
+            (" [Stage All(a)] ", GitPanelAction::StageAll, Color::LightGreen),
+            (" [Unstage All(u)] ", GitPanelAction::UnstageAll, Color::LightYellow),
+            (" [Commit(Enter)] ", GitPanelAction::Commit, Color::LightBlue),
+            (push_lbl, GitPanelAction::Push, Color::LightMagenta),
+            (" [Refresh(r)] ", GitPanelAction::Refresh, Color::LightCyan),
+        ];
+        let mut bx = inner.x + 1;
+        let max_bx = inner.x + inner.width;
+        for (lbl, action, fg) in buttons {
+            let w = lbl.width() as u16;
+            if bx + w > max_bx {
+                break;
+            }
+            let rect = Rect::new(bx, btn_y, w, 1);
+            frame.render_widget(
+                Paragraph::new(lbl).style(
+                    Style::default()
+                        .bg(Color::Rgb(46, 52, 68))
+                        .fg(fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                rect,
+            );
+            app.layout.git_action_buttons.push((rect, action));
+            bx = bx.saturating_add(w + 1);
+        }
+    }
+
+    // Status / error message row
+    let status_y = footer_top + 3;
+    if status_y < inner.y + inner.height {
+        let (msg, color) = if let Some(err) = app.git.last_error.as_deref() {
+            (
+                format!(" Error: {}", err.lines().next().unwrap_or(err)),
+                Color::LightRed,
+            )
+        } else if let Some(out) = app.git.last_output.as_deref() {
+            (format!(" {out}"), Color::LightGreen)
+        } else {
+            (String::new(), Color::DarkGray)
+        };
+        frame.render_widget(
+            Paragraph::new(clip_to_width(&msg, inner.width as usize))
+                .style(Style::default().fg(color)),
+            Rect::new(inner.x, status_y, inner.width, 1),
+        );
+    }
+
+    // Help footer
+    let help_y = footer_top + 4;
+    if help_y < inner.y + inner.height {
+        let help = " Space:Stage/Unstage  c/Tab:Message  g:Graph  o:Open  r:Refresh  Esc:Close ";
+        frame.render_widget(
+            Paragraph::new(clip_to_width(help, inner.width as usize))
+                .style(Style::default().bg(BG_POPUP).fg(Color::DarkGray)),
+            Rect::new(inner.x, help_y, inner.width, 1),
+        );
+    }
+}
+
+fn render_git_graph_tab(frame: &mut Frame<'_>, app: &mut App, inner: Rect) {
+    let footer_rows = 2u16.min(inner.height.saturating_sub(3));
+    let list_y = inner.y + 2;
+    let list_h = inner.height.saturating_sub(2 + footer_rows);
+    app.layout.git_list_area = Rect::new(inner.x, list_y, inner.width, list_h);
+
+    let lane_colors = [
+        Color::LightCyan,
+        Color::LightGreen,
+        Color::LightMagenta,
+        Color::LightYellow,
+        Color::LightBlue,
+    ];
+
+    if list_h > 0 {
+        if app.git.graph_lines.is_empty() {
+            frame.render_widget(
+                Paragraph::new("  No commits yet")
+                    .style(Style::default().fg(Color::DarkGray)),
+                Rect::new(inner.x, list_y, inner.width, 1),
+            );
+        } else {
+            app.git.ensure_graph_visible(list_h as usize);
+            let max_rows = list_h as usize;
+            for screen_row in 0..max_rows {
+                let idx = app.git.graph_scroll_y + screen_row;
+                let Some(entry) = app.git.graph_lines.get(idx) else {
+                    break;
+                };
+                let rect = Rect::new(inner.x, list_y + screen_row as u16, inner.width, 1);
+                let is_sel = idx == app.git.graph_selected;
+                let bg = if is_sel { BG_SELECTION } else { BG_POPUP };
+
+                let mut spans = Vec::new();
+                spans.push(Span::styled(" ", Style::default().bg(bg)));
+                let mut used_w = 1usize;
+
+                // Render graph lane characters with rotating lane colors.
+                let mut lane_idx = 0usize;
+                for ch in entry.graph.chars() {
+                    let color = if ch == ' ' {
+                        Color::DarkGray
+                    } else {
+                        let c = lane_colors[lane_idx % lane_colors.len()];
+                        lane_idx += 1;
+                        c
+                    };
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    spans.push(Span::styled(
+                        s.to_string(),
+                        Style::default().bg(bg).fg(color),
+                    ));
+                    used_w += s.width();
+                }
+
+                if let Some(hash) = entry.hash.as_deref() {
+                    let hash_str = format!("{hash} ");
+                    used_w += hash_str.width();
+                    spans.push(Span::styled(
+                        hash_str,
+                        Style::default()
+                            .bg(bg)
+                            .fg(Color::LightYellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+
+                    let total_w = inner.width as usize;
+                    let date_str = if !entry.date.is_empty() && total_w > used_w + 18 {
+                        format!(" {}", entry.date)
+                    } else {
+                        String::new()
+                    };
+                    let date_w = date_str.width();
+
+                    if !entry.refs.is_empty() && total_w > used_w + date_w + 4 {
+                        let max_refs_w = (total_w - used_w - date_w).saturating_sub(2);
+                        let clipped_refs = clip_to_width(&entry.refs, max_refs_w);
+                        let refs_str = format!("{clipped_refs} ");
+                        used_w += refs_str.width();
+                        spans.push(Span::styled(
+                            refs_str,
+                            Style::default().bg(bg).fg(Color::LightCyan),
+                        ));
+                    }
+
+                    let avail_subj = total_w.saturating_sub(used_w + date_w);
+                    let subj = clip_to_width(&entry.subject, avail_subj);
+                    let pad = avail_subj.saturating_sub(subj.width());
+                    spans.push(Span::styled(
+                        format!("{subj}{}", " ".repeat(pad)),
+                        Style::default().bg(bg).fg(if is_sel {
+                            Color::White
+                        } else {
+                            Color::Rgb(220, 224, 232)
+                        }),
+                    ));
+                    if !date_str.is_empty() {
+                        spans.push(Span::styled(
+                            date_str,
+                            Style::default().bg(bg).fg(Color::DarkGray),
+                        ));
+                    }
+                } else {
+                    let pad = (inner.width as usize).saturating_sub(used_w);
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+                    }
+                }
+
+                frame.render_widget(
+                    Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+                    rect,
+                );
+            }
+        }
+    }
+
+    let footer_top = list_y + list_h;
+    if footer_top < inner.y + inner.height {
+        let msg = if let Some(err) = app.git.last_error.as_deref() {
+            (
+                format!(" Error: {}", err.lines().next().unwrap_or(err)),
+                Color::LightRed,
+            )
+        } else if let Some(out) = app.git.last_output.as_deref() {
+            (format!(" {out}"), Color::LightGreen)
+        } else {
+            (
+                "─".repeat(inner.width as usize),
+                Color::DarkGray,
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(clip_to_width(&msg.0, inner.width as usize))
+                .style(Style::default().fg(msg.1)),
+            Rect::new(inner.x, footer_top, inner.width, 1),
+        );
+    }
+
+    let help_y = footer_top + 1;
+    if help_y < inner.y + inner.height {
+        let help = " ↑/↓/PgUp/PgDn:Scroll  1/g:Changes  p:Push  r:Refresh  Esc:Close ";
+        frame.render_widget(
+            Paragraph::new(clip_to_width(help, inner.width as usize))
+                .style(Style::default().bg(BG_POPUP).fg(Color::DarkGray)),
+            Rect::new(inner.x, help_y, inner.width, 1),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1324,6 +1881,90 @@ mod tests {
 
         let screen = buffer_text(&terminal);
         assert!(screen.contains("[Term]"));
+        assert!(screen.contains("[Git]"));
         assert!(app.layout.terminal_btn_rect.width > 0);
+        assert!(app.layout.git_btn_rect.width > 0);
+    }
+
+    #[test]
+    fn renders_git_branch_in_status_bar_and_panels() {
+        use crate::git::{GitFileEntry, GitGraphLine, GitStatusSnapshot};
+
+        let mut app = App::with_clipboard(
+            PathBuf::from("."),
+            Vec::new(),
+            ClipboardManager::in_memory(),
+        );
+        app.git.snapshot = GitStatusSnapshot {
+            repo_root: Some(PathBuf::from("/tmp/repo")),
+            branch: Some("main".to_string()),
+            upstream: Some("origin/main".to_string()),
+            ahead: 1,
+            behind: 0,
+            entries: vec![
+                GitFileEntry {
+                    path: "src/editor.rs".to_string(),
+                    orig_path: None,
+                    status_code: 'M',
+                    section: GitFileSection::Staged,
+                },
+                GitFileEntry {
+                    path: "src/app.rs".to_string(),
+                    orig_path: None,
+                    status_code: 'M',
+                    section: GitFileSection::Unstaged,
+                },
+                GitFileEntry {
+                    path: "src/git.rs".to_string(),
+                    orig_path: None,
+                    status_code: '?',
+                    section: GitFileSection::Untracked,
+                },
+            ],
+        };
+        app.git.graph_lines = vec![
+            GitGraphLine {
+                graph: "* ".to_string(),
+                hash: Some("abc1234".to_string()),
+                refs: "(HEAD -> main)".to_string(),
+                subject: "feat: add git panel".to_string(),
+                author: "Tester".to_string(),
+                date: "2026-12-31".to_string(),
+            },
+            GitGraphLine {
+                graph: "|\\".to_string(),
+                hash: None,
+                refs: String::new(),
+                subject: String::new(),
+                author: String::new(),
+                date: String::new(),
+            },
+        ];
+
+        // Changes tab
+        app.focus = Focus::GitPanel;
+        app.git.tab = GitPanelTab::Changes;
+        let backend = TestBackend::new(96, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("git:main ↑1"));
+        assert!(screen.contains("Staged Changes (1)"));
+        assert!(screen.contains("src/editor.rs"));
+        assert!(screen.contains("src/app.rs"));
+        assert!(screen.contains("src/git.rs"));
+        assert!(screen.contains("[Stage All(a)]"));
+        assert_eq!(app.layout.git_item_rects.len(), 3);
+        assert_eq!(app.layout.git_tab_rects.len(), 2);
+
+        // Graph tab
+        app.git.tab = GitPanelTab::Graph;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("abc1234"));
+        assert!(screen.contains("(HEAD -> main)"));
+        assert!(screen.contains("feat: add git panel"));
+        assert!(screen.contains("2026-12-31"));
+        assert!(screen.contains("|\\"));
     }
 }
